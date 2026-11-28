@@ -42,6 +42,13 @@ const JUNK_TAGS = new Set([
   'usa', 'uk', 'canadian', 'australian', 'male vocalists', 'female vocalists', 'male vocalist', 'female vocalist', 'singer-songwriter',
 ]);
 
+// Broad tags that say little about a song's specific vibe; they count less when matching.
+export const GENERIC_TAGS = new Set([
+  'pop', 'rock', 'electronic', 'dance', 'alternative', 'indie', 'hip-hop', 'hip hop', 'rap', 'rnb', 'r&b', 'soul',
+  'singer songwriter', 'acoustic', 'folk', 'jazz', 'classic rock', 'electronica', 'experimental', 'instrumental',
+  'oldies', 'world', 'international', 'soundtrack', 'mainstream', 'hits', 'chart', 'top 40',
+]);
+
 export function cleanTags(tags, artistName = '') {
   const a = artistName.toLowerCase();
   const out = {};
@@ -131,7 +138,23 @@ function jsonp(url, ms = 10000) {
   });
 }
 
-const deezer = (path) => cached(`dz:${path}`, () => jsonp(DEEZER + path));
+// Deezer allows about 50 requests per 5 seconds; space calls out and retry when the quota is hit.
+let dzNext = 0;
+async function dzThrottled(path, tries = 3) {
+  const wait = Math.max(0, dzNext - Date.now());
+  dzNext = Math.max(dzNext, Date.now()) + 130;
+  if (wait) await new Promise((r) => setTimeout(r, wait));
+  try {
+    return await jsonp(DEEZER + path);
+  } catch (e) {
+    if (tries > 1 && /quota|timeout/i.test(e.message)) {
+      await new Promise((r) => setTimeout(r, 1500));
+      return dzThrottled(path, tries - 1);
+    }
+    throw e;
+  }
+}
+const deezer = (path) => cached(`dz:${path}`, () => dzThrottled(path));
 
 const dzTrack = (t) => ({
   title: t.title_short || t.title,
@@ -144,11 +167,13 @@ const dzTrack = (t) => ({
 
 export async function dzSearchTrack(title, artist) {
   const q = `artist:"${artist}" track:"${title}"`;
+  const a = String(artist).toLowerCase().split(/,|&| feat/)[0].trim();
+  const pick = (list = []) => list.find((x) => x.artist?.name?.toLowerCase().includes(a) || a.includes(x.artist?.name?.toLowerCase())) || null;
   const d = await deezer(`/search?q=${encodeURIComponent(q)}&limit=5`).catch(() => null);
-  let t = d?.data?.[0];
+  let t = pick(d?.data) || d?.data?.[0];
   if (!t) {
     const d2 = await deezer(`/search?q=${encodeURIComponent(`${title} ${artist}`)}&limit=5`).catch(() => null);
-    t = d2?.data?.[0];
+    t = pick(d2?.data);
   }
   return t ? { ...dzTrack(t), artistId: t.artist?.id } : null;
 }

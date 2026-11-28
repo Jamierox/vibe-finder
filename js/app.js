@@ -54,7 +54,9 @@ function combinedTaste() {
   const sources = ['taste_spotify', 'taste_lastfm', 'taste_import'].map((k) => store.get(k)).filter(Boolean);
   const artistWeight = {};
   const knownTracks = {};
+  const topTracks = [];
   for (const s of sources) {
+    (s.topTracks || []).forEach((t) => topTracks.push(t));
     for (const [k, v] of Object.entries(normWeights(s.artistWeight))) artistWeight[k] = (artistWeight[k] || 0) + v;
     Object.assign(knownTracks, s.knownTracks || {});
   }
@@ -63,7 +65,7 @@ function combinedTaste() {
     .map(([k]) => k);
   const tagCache = store.get('taste_tags');
   const sig = topArtists.slice(0, 20).join('|');
-  return { artistWeight, knownTracks, topArtists, tags: tagCache?.sig === sig ? tagCache.tags : null, sig, sources: sources.length };
+  return { artistWeight, knownTracks, topTracks, topArtists, tags: tagCache?.sig === sig ? tagCache.tags : null, sig, sources: sources.length };
 }
 
 let tagJob = null;
@@ -103,7 +105,7 @@ async function refreshLastfmTaste() {
     artists.forEach((a) => (artistWeight[a.name.toLowerCase()] = a.plays));
     const knownTracks = {};
     tracks.forEach((t) => (knownTracks[`${t.title}|${t.artist}`.toLowerCase()] = 1));
-    store.set('taste_lastfm', { source: 'lastfm', updated: Date.now(), artistWeight, knownTracks });
+    store.set('taste_lastfm', { source: 'lastfm', updated: Date.now(), artistWeight, knownTracks, topTracks: tracks.slice(0, 100) });
   } catch (e) {
     toast(`Last.fm user: ${e.message}`);
   }
@@ -299,6 +301,8 @@ async function onTypeSubmit(ev) {
 
 // ---------------- result view ----------------
 function show(view) {
+  if (view === 'home') $('backdrop').classList.remove('on');
+  else if (state.seed?.image) $('backdrop').classList.add('on');
   $('home').hidden = view !== 'home';
   $('result').hidden = view !== 'result';
   window.scrollTo({ top: 0 });
@@ -320,6 +324,8 @@ function renderNow(seed) {
   const img = $('nowImg');
   if (seed.image) img.src = seed.image;
   else img.removeAttribute('src');
+  $('backdrop').style.backgroundImage = seed.image ? `url("${seed.image.replace(/"/g, '%22')}")` : '';
+  $('backdrop').classList.toggle('on', !!seed.image);
   const year = seed.releaseDate ? String(seed.releaseDate).slice(0, 4) : '';
   const meta = [seed.album, year, fmtDuration(seed.durationMs), seed.bpm ? `${Math.round(seed.bpm)} BPM` : '', seed.label].filter(Boolean);
   $('nowMeta').textContent = meta.join(' · ');
@@ -380,8 +386,12 @@ async function showSong(song) {
   $('saveBtn').hidden = true;
   $('saveBtn').onclick = null;
   $('saveBtn').disabled = false;
-  $('saveBtn').textContent = 'Save as Spotify playlist';
+  $('saveBtn').textContent = 'Save top 30 to Spotify';
   $('listCount').textContent = '';
+  $('pager').hidden = true;
+  $('regen').hidden = true;
+  state.ranked = [];
+  renderLevels();
   setLoading('Getting song details…');
   renderNow(seed);
   show('result');
@@ -450,7 +460,8 @@ async function showSong(song) {
     if (run !== state.runId) return;
     renderVibe(res.vibe.moods.length || res.vibe.genres.length ? res.vibe : describeVibe(res.seedTags, res.features), res.features, about);
     state.candidates = res.candidates;
-    renderList();
+    rankAll();
+    renderPage(0);
     setLoading(null);
     if (!res.candidates.length) {
       $('list').innerHTML = `<li class="muted">No similar songs found${lastfmKey ? '' : ' — adding a free Last.fm key in Settings gives much better results'}.</li>`;
@@ -467,58 +478,139 @@ function setLoading(text) {
   if (text) $('loadingText').textContent = text;
 }
 
-function renderList() {
-  const familiarity = Number($('familiarity').value) / 100;
-  state.shown = rank(state.candidates, { familiarity, seedArtist: state.seed.artist, limit: 30 });
-  $('listCount').textContent = state.shown.length ? `${state.shown.length} songs` : '';
-  $('list').innerHTML = state.shown
-    .map(
-      (t, i) => `<li class="track" data-i="${i}">
-        <button class="art ${t.preview ? '' : 'noprev'}" data-act="play" aria-label="Play preview">
-          ${t.image ? `<img src="${esc(t.image)}" alt="" loading="lazy" onerror="this.remove()">` : ''}
-          ${t.preview ? '<span class="play">▶</span>' : ''}
-        </button>
-        <div class="info">
-          <div class="t">${esc(t.title)}</div>
-          <div class="a">${esc(t.artist)}</div>
-          <div class="why">${esc(reasonFor(t))}</div>
-        </div>
-        <a class="open" href="${esc(spotifyUrl(t))}" target="_blank" rel="noopener" aria-label="Open in Spotify">
-          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4.6 14.4a.6.6 0 0 1-.9.2c-2.4-1.5-5.4-1.8-8.9-1a.6.6 0 1 1-.3-1.2c3.8-.9 7.2-.5 9.9 1.1.3.2.4.6.2.9Zm1.2-2.7a.8.8 0 0 1-1.1.3c-2.7-1.7-6.9-2.2-10.2-1.2a.8.8 0 1 1-.4-1.5c3.7-1.1 8.4-.6 11.5 1.3.4.3.5.8.2 1.1Zm.1-2.8C14.7 9 9.4 8.8 6.3 9.7a1 1 0 1 1-.6-1.8c3.5-1.1 9.4-.9 13.1 1.3a1 1 0 0 1-.9 1.7Z"/></svg>
-        </a>
-      </li>`,
-    )
-    .join('');
+const PAGE = 10;
+const LEVELS = [
+  { label: 'New', f: 0 },
+  { label: 'Mostly new', f: 0.33 },
+  { label: 'Mix', f: 0.66 },
+  { label: 'Familiar', f: 1 },
+];
+
+function currentLevel() {
+  const v = Number(store.get('level', 1));
+  return Number.isInteger(v) && v >= 0 && v < LEVELS.length ? v : 1;
+}
+
+function renderLevels(selected = currentLevel()) {
+  $('levels').innerHTML = LEVELS.map(
+    (l, i) => `<button type="button" role="radio" aria-checked="${i === selected}" data-level="${i}" class="${i === selected ? 'on' : ''}">${l.label}</button>`,
+  ).join('');
+  $('levels').style.setProperty('--sel', selected);
+}
+
+// Picking a level while a list is showing asks before replacing the list.
+function onLevelPick(i) {
+  if (!state.candidates.length) {
+    store.set('level', i);
+    renderLevels(i);
+    return;
+  }
+  renderLevels(i);
+  if (i === currentLevel()) {
+    $('regen').hidden = true;
+    return;
+  }
+  $('regenText').textContent = `Make a new list leaning “${LEVELS[i].label}”?`;
+  $('regen').dataset.level = i;
+  $('regen').hidden = false;
+}
+
+function confirmRegen(yes) {
+  const i = Number($('regen').dataset.level);
+  $('regen').hidden = true;
+  if (!yes) {
+    renderLevels(currentLevel());
+    return;
+  }
+  store.set('level', i);
+  renderLevels(i);
+  stopPreview();
+  rankAll();
+  renderPage(0);
+}
+
+function rankAll() {
+  state.ranked = rank(state.candidates, { familiarity: LEVELS[currentLevel()].f, seedArtist: state.seed.artist, limit: 60 });
+}
+
+const trackRow = (t, n) => `<li class="track" data-n="${n}" style="--i:${n % PAGE}">
+    <span class="num">${n + 1}</span>
+    <button class="art" data-act="play" aria-label="Play preview of ${esc(t.title)}">
+      ${t.image ? `<img src="${esc(t.image)}" alt="" loading="lazy" onerror="this.remove()">` : ''}
+      <span class="play">${t.preview ? '<svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M8 5.5v13a1 1 0 0 0 1.5.9l10.4-6.5a1 1 0 0 0 0-1.8L9.5 4.6A1 1 0 0 0 8 5.5Z"/></svg>' : ''}</span>
+      <span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>
+    </button>
+    <div class="info">
+      <div class="t">${esc(t.title)}</div>
+      <div class="a">${esc(t.artist)}</div>
+      <div class="why">${esc(reasonFor(t))}</div>
+    </div>
+    <a class="open" href="${esc(spotifyUrl(t))}" target="_blank" rel="noopener" aria-label="Open ${esc(t.title)} in Spotify">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4.6 14.4a.6.6 0 0 1-.9.2c-2.4-1.5-5.4-1.8-8.9-1a.6.6 0 1 1-.3-1.2c3.8-.9 7.2-.5 9.9 1.1.3.2.4.6.2.9Zm1.2-2.7a.8.8 0 0 1-1.1.3c-2.7-1.7-6.9-2.2-10.2-1.2a.8.8 0 1 1-.4-1.5c3.7-1.1 8.4-.6 11.5 1.3.4.3.5.8.2 1.1Zm.1-2.8C14.7 9 9.4 8.8 6.3 9.7a1 1 0 1 1-.6-1.8c3.5-1.1 9.4-.9 13.1 1.3a1 1 0 0 1-.9 1.7Z"/></svg>
+    </a>
+  </li>`;
+
+function renderPage(page) {
+  const total = state.ranked.length;
+  const pages = Math.max(1, Math.ceil(total / PAGE));
+  state.page = Math.min(Math.max(0, page), pages - 1);
+  const from = state.page * PAGE;
+  state.shown = state.ranked.slice(from, from + PAGE);
+  $('listCount').textContent = total ? `${from + 1}–${from + state.shown.length} of ${total}` : '';
+  const list = $('list');
+  list.classList.remove('enter');
+  list.innerHTML = state.shown.map((t, i) => trackRow(t, from + i)).join('');
+  void list.offsetWidth; // restart the entrance animation
+  list.classList.add('enter');
+  $('pager').hidden = pages <= 1;
+  $('prevPage').disabled = state.page === 0;
+  $('nextPage').disabled = state.page >= pages - 1;
+  $('nextPage').textContent = state.page >= pages - 1 ? 'That’s all' : `Next ${Math.min(PAGE, total - from - PAGE)}`;
   enrichShown();
 }
 
-// Fetch cover art + 30s previews from Deezer for list items that don't have them yet.
+function goPage(delta) {
+  stopPreview();
+  renderPage(state.page + delta);
+  $('listHead').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// Fetch cover art + 30-second previews for the songs on screen: Deezer first, then Apple's iTunes.
 let enrichRun = 0;
 async function enrichShown() {
   const run = ++enrichRun;
-  const todo = state.shown.filter((t) => !t.image || !t.preview).filter((t) => !t.enriched);
+  const todo = state.shown.filter((t) => (!t.image || !t.preview) && !t.enriched);
   let i = 0;
+  const paint = (t) => {
+    const n = state.ranked.indexOf(t);
+    const art = document.querySelector(`.track[data-n="${n}"] .art`);
+    if (!art || run !== enrichRun) return;
+    if (t.image && !art.querySelector('img')) art.insertAdjacentHTML('afterbegin', `<img src="${esc(t.image)}" alt="" class="fade-in" onerror="this.remove()">`);
+    if (t.preview && !art.querySelector('.play svg'))
+      art.querySelector('.play').innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M8 5.5v13a1 1 0 0 0 1.5.9l10.4-6.5a1 1 0 0 0 0-1.8L9.5 4.6A1 1 0 0 0 8 5.5Z"/></svg>';
+  };
   const worker = async () => {
     while (i < todo.length && run === enrichRun) {
       const t = todo[i++];
       t.enriched = true;
       const dz = await src.dzSearchTrack(t.title, t.artist).catch(() => null);
-      if (!dz) continue;
+      if (dz) {
+        t.image ||= dz.image;
+        t.preview ||= dz.preview;
+      }
+      if (!t.image) {
+        const it = await src.itSearch(t.title, t.artist).catch(() => null);
+        if (it) {
+          t.image ||= it.image?.replace('600x600bb', '200x200bb');
+          t.preview ||= it.preview;
+        }
+      }
       const orig = state.candidates.find((c) => c.title === t.title && c.artist === t.artist);
-      for (const obj of [t, orig].filter(Boolean)) {
-        obj.image ||= dz.image;
-        obj.preview ||= dz.preview;
-        obj.enriched = true;
-      }
-      const idx = state.shown.indexOf(t);
-      const li = document.querySelector(`.track[data-i="${idx}"] .art`);
-      if (li && run === enrichRun) {
-        li.classList.toggle('noprev', !t.preview);
-        li.innerHTML = `${t.image ? `<img src="${esc(t.image)}" alt="" onerror="this.remove()">` : ''}${t.preview ? '<span class="play">▶</span>' : ''}`;
-      }
+      if (orig) Object.assign(orig, { image: t.image, preview: t.preview, enriched: true });
+      paint(t);
     }
   };
-  await Promise.all([worker(), worker(), worker(), worker()]);
+  await Promise.all([worker(), worker(), worker()]);
 }
 
 // ---------------- previews ----------------
@@ -526,8 +618,8 @@ function stopPreview() {
   const p = $('player');
   p.pause();
   document.querySelectorAll('.track.playing').forEach((el) => el.classList.remove('playing'));
-  document.querySelectorAll('.track .play').forEach((el) => (el.textContent = '▶'));
-  $('nowPreview').textContent = '▶ Preview';
+  $('nowPreview').classList.remove('playing');
+  $('nowPreview').querySelector('span').textContent = 'Preview';
 }
 
 function playPreview(url, el, label) {
@@ -537,12 +629,11 @@ function playPreview(url, el, label) {
   if (same) return;
   p.src = url;
   p.play().catch(() => toast("Couldn't play the preview"));
-  if (el) {
-    el.classList.add('playing');
-    const icon = el.querySelector('.play');
-    if (icon) icon.textContent = '❚❚';
+  el?.classList.add('playing');
+  if (label) {
+    label.classList.add('playing');
+    label.querySelector('span').textContent = 'Pause';
   }
-  if (label) label.textContent = '❚❚ Pause';
 }
 
 // ---------------- playlist ----------------
@@ -550,7 +641,7 @@ async function savePlaylist() {
   const btn = $('saveBtn');
   btn.disabled = true;
   try {
-    const tracks = state.shown.slice(0, 30);
+    const tracks = state.ranked.slice(0, 30);
     const uris = [];
     if (state.seed.spotifyId) uris.push(`spotify:track:${state.seed.spotifyId}`);
     let done = 0;
@@ -582,7 +673,7 @@ async function savePlaylist() {
     toast(`Couldn't save the playlist: ${e.message}`, 5000);
   }
   btn.disabled = false;
-  btn.textContent = 'Save as Spotify playlist';
+  btn.textContent = 'Save top 30 to Spotify';
 }
 
 // ---------------- wiring ----------------
@@ -609,19 +700,21 @@ function wire() {
     const h = store.get('history', [])[Number(b.dataset.i)];
     if (h) showSong({ title: h.title, artist: h.artist, image: h.image, spotifyId: h.spotifyId });
   });
-  $('familiarity').addEventListener('input', () => {
-    store.set('familiarity', $('familiarity').value);
-    if (state.candidates.length) {
-      stopPreview();
-      renderList();
-    }
+  $('levels').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-level]');
+    if (b) onLevelPick(Number(b.dataset.level));
   });
+  $('regenYes').addEventListener('click', () => confirmRegen(true));
+  $('regenNo').addEventListener('click', () => confirmRegen(false));
+  $('prevPage').addEventListener('click', () => goPage(-1));
+  $('nextPage').addEventListener('click', () => goPage(1));
   $('list').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-act="play"]');
     if (!btn) return;
     const li = btn.closest('.track');
-    const t = state.shown[Number(li.dataset.i)];
+    const t = state.ranked[Number(li.dataset.n)];
     if (t?.preview) playPreview(t.preview, li);
+    else toast('No preview for this one — open it in Spotify');
   });
   $('nowPreview').addEventListener('click', () => state.seed?.preview && playPreview(state.seed.preview, null, $('nowPreview')));
   $('player').addEventListener('ended', stopPreview);
@@ -707,7 +800,7 @@ function readSongFromUrl() {
 
 async function init() {
   wire();
-  $('familiarity').value = store.get('familiarity', '25');
+  renderLevels();
   renderHistory();
   try {
     const token = await spotify.handleRedirect();
@@ -720,7 +813,7 @@ async function init() {
   }
   // Refresh the Spotify taste profile every few days.
   const sp = store.get('taste_spotify');
-  if (spotify.isLoggedIn() && (!sp || Date.now() - sp.updated > 3 * 864e5)) refreshSpotifyTaste(true);
+  if (spotify.isLoggedIn() && (!sp || !sp.topTracks || Date.now() - sp.updated > 3 * 864e5)) refreshSpotifyTaste(true);
   // A song handed over by the Shazam shortcut: ?q=Title%0AArtist  (or ?title=…&artist=…)
   const received = readSongFromUrl();
   if (received) {

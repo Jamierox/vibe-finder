@@ -162,10 +162,14 @@ export async function loadTaste() {
   addArtists(artistsShort, 1.2);
 
   const knownTracks = {};
+  const topTracks = [];
   const addTracks = (items) =>
     items.forEach((t) => {
       if (!t) return;
-      knownTracks[`${t.name}|${t.artists[0]?.name}`.toLowerCase()] = 1;
+      const key = `${t.name}|${t.artists[0]?.name}`.toLowerCase();
+      if (!knownTracks[key] && topTracks.length < 200)
+        topTracks.push({ title: t.name, artist: t.artists[0]?.name, spotifyId: t.id, image: t.album?.images?.[1]?.url || t.album?.images?.[0]?.url });
+      knownTracks[key] = 1;
       const k = t.artists[0]?.name.toLowerCase();
       if (k) artistWeight[k] = (artistWeight[k] || 0) + 0.15;
     });
@@ -189,6 +193,7 @@ export async function loadTaste() {
     artistWeight,
     topArtists,
     knownTracks,
+    topTracks,
     genres,
   };
 }

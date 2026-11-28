@@ -4,8 +4,8 @@ Tap the mic, let it hear the song that's playing, and get:
 
 - **The song**: title, artist, album, year, length, BPM, label, a short description and a 30-second preview.
 - **Its vibe**: mood and genre tags (e.g. *dreamy · chill · psychedelic*), plus energy / happiness / danceability bars when available.
-- **About 30 songs with the same vibe**, ranked by how close their mood is and nudged by your own taste. A **Brand new ↔ Familiar** slider decides whether to lean towards discoveries or artists you already love.
-- **Open in Spotify** for any song, or **Save as Spotify playlist** for the whole list.
+- **Songs with the same vibe, 10 at a time**, best match first, with *Next 10* to see more. A 4-step **New · Mostly new · Mix · Familiar** selector decides whether to lean towards discoveries or songs and artists you already love (it asks before replacing the list).
+- **Open in Spotify** for any song, or **Save top 30 to Spotify** as a playlist.
 
 It is a web app (PWA): no App Store, no APK. It works on iPhone and Android.
 

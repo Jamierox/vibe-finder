@@ -38,10 +38,23 @@ function mergeTags(...weighted) {
   return out;
 }
 
-// Moods count a bit more than genres when matching vibe.
+// Moods and specific genres (e.g. "punjabi", "bhangra", "dream pop") count most; broad tags like
+// "pop" or "rock" count little, so a Punjabi pop song is not matched to any pop song.
 function moodWeighted(tags) {
   const out = {};
-  for (const k in tags) out[k] = tags[k] * (MOOD_WORDS.has(k) ? 1.6 : 1);
+  for (const k in tags) out[k] = tags[k] * (MOOD_WORDS.has(k) ? 1.6 : src.GENERIC_TAGS.has(k) ? 0.35 : 1.25);
+  return out;
+}
+
+// Splits store genres such as "Punjabi Pop" or "Indian Pop" into useful tags.
+function genreTags(genres = []) {
+  const out = {};
+  for (const g of genres) {
+    const full = g.toLowerCase().trim();
+    if (!full) continue;
+    out[full] = Math.max(out[full] || 0, 0.9);
+    for (const w of full.split(/[\s/&-]+/)) if (w.length > 2 && !src.GENERIC_TAGS.has(w)) out[w] = Math.max(out[w] || 0, 0.8);
+  }
   return out;
 }
 
@@ -113,8 +126,7 @@ export async function findSimilar(seed, { lastfmKey, taste, onProgress } = {}) {
     seed.spotifyId ? src.rbAudioFeatures(seed.spotifyId) : null,
     seed.deezerArtistId ? { artistId: seed.deezerArtistId } : src.dzSearchTrack(seed.title, seed.artist),
   ]);
-  let seedTags = mergeTags([trackTags, 1], [artistTags, Object.keys(trackTags).length ? 0.5 : 1]);
-  (seed.genres || []).forEach((g) => (seedTags[g.toLowerCase()] = (seedTags[g.toLowerCase()] || 0) + 0.5));
+  const seedTags = mergeTags([trackTags, 1], [artistTags, Object.keys(trackTags).length ? 0.5 : 1], [genreTags(seed.genres), 1]);
   const vibe = describeVibe(seedTags, features);
 
   progress('Finding songs with the same mood…');
@@ -132,11 +144,18 @@ export async function findSimilar(seed, { lastfmKey, taste, onProgress } = {}) {
     .sort((a, b) => b[1] - a[1])
     .slice(0, 8)
     .map(([k]) => k);
-  const discoveryTags = [...topMoodTags.filter((t) => MOOD_WORDS.has(t)).slice(0, 1), ...topMoodTags.filter((t) => !MOOD_WORDS.has(t)).slice(0, 1)];
+  // Tag charts only for specific tags — "pop" charts would just add global hits.
+  const specific = topMoodTags.filter((t) => !src.GENERIC_TAGS.has(t));
+  const discoveryTags = [...specific.filter((t) => !MOOD_WORDS.has(t)).slice(0, 2), ...specific.filter((t) => MOOD_WORDS.has(t)).slice(0, 1)];
+  let lfmSimilarCount = 0;
 
   await Promise.all([
     // Last.fm "people who play this also play" similar tracks.
-    hasLfm && src.lfmSimilarTracks(seed.artist, seed.title, lastfmKey).then((list) => list.forEach((t) => add(t, 0.35 + 0.65 * t.score, 'lastfm'))),
+    hasLfm &&
+      src.lfmSimilarTracks(seed.artist, seed.title, lastfmKey).then((list) => {
+        lfmSimilarCount = list.length;
+        list.forEach((t) => add(t, 0.35 + 0.65 * t.score, 'lastfm'));
+      }),
     // Last.fm similar artists -> their best songs (adds discovery beyond the exact track).
     hasLfm &&
       src.lfmSimilarArtists(seed.artist, lastfmKey, 18).then((artists) =>
@@ -157,6 +176,15 @@ export async function findSimilar(seed, { lastfmKey, taste, onProgress } = {}) {
     hasLfm &&
       Promise.all(discoveryTags.map((tag) => src.lfmTagTopTracks(tag, lastfmKey, 40).then((list) => list.forEach((t, i) => add(t, 0.3 - (i / 40) * 0.15, `tag:${tag}`))))),
   ]);
+
+  // Songs from your own library/top tracks join in, so "Familiar" has something to show; the mood
+  // match decides whether they fit.
+  (taste?.topTracks || []).forEach((t) => add(t, 0.22, 'your-library'));
+
+  // For lesser-known songs Last.fm knows few listeners, so lean on Deezer's artist radio instead.
+  if (lfmSimilarCount < 15)
+    for (const c of found.values())
+      for (const k of ['deezer-radio', 'deezer-related']) if (c.sources[k]) c.sources[k] = Math.min(1, c.sources[k] * 1.45);
 
   // Drop the song itself (and other versions of it).
   const seedKey = trackKey(seed.title, seed.artist);
@@ -185,7 +213,8 @@ export async function findSimilar(seed, { lastfmKey, taste, onProgress } = {}) {
       const aTags = artistTagMap.get(c.artist) || {};
       c.tags = mergeTags([c.trackTags || {}, 1], [aTags, c.trackTags && Object.keys(c.trackTags).length ? 0.5 : 1]);
       const vec = moodWeighted(c.tags);
-      c.mood = cosine(seedVec, vec);
+      // Songs with no tags at all get a neutral score instead of zero.
+      c.mood = Object.keys(c.tags).length ? cosine(seedVec, vec) : 0.3;
       c.tasteMatch = tasteVec ? cosine(tasteVec, vec) : 0;
       c.sharedTags = Object.keys(c.tags)
         .filter((k) => k in seedTags)
@@ -201,6 +230,10 @@ export async function findSimilar(seed, { lastfmKey, taste, onProgress } = {}) {
     }
   }
 
+  // Re-normalise mood so the best match is 1.
+  const maxMood = Math.max(...candidates.map((c) => c.mood), 0.01);
+  for (const c of candidates) c.mood = c.mood / maxMood;
+
   const maxRaw = Math.max(...candidates.map((c) => c.raw), 0.01);
   const maxFav = Math.max(...Object.values(taste?.artistWeight || { x: 1 }), 0.01);
   for (const c of candidates) {
@@ -215,12 +248,15 @@ export async function findSimilar(seed, { lastfmKey, taste, onProgress } = {}) {
 /**
  * Orders candidates. familiarity: 0 = only new discoveries … 1 = lean on artists you already love.
  */
-export function rank(candidates, { familiarity = 0.3, seedArtist = '', limit = 30 } = {}) {
+export function rank(candidates, { familiarity = 0.3, seedArtist = '', limit = 60 } = {}) {
   const f = familiarity;
   const scored = candidates.map((c) => {
-    let score = 0.42 * c.sim + 0.38 * c.mood + 0.12 * c.tasteMatch + (f - 0.35) * 0.35 * c.fav;
-    if (c.known) score *= f < 0.5 ? 0.35 : 0.85;
-    return { ...c, score };
+    // Vibe = how strongly the sources link it to the song + how close its moods/genres are.
+    const vibe = 0.45 * c.sim + 0.45 * c.mood + 0.1 * c.tasteMatch;
+    let score = vibe + (f - 0.3) * 0.3 * c.fav;
+    if (c.known) score *= [0.3, 0.6, 0.9, 1.1][Math.round(f * 3)];
+    else if (f >= 0.99 && c.fav === 0) score *= 0.85;
+    return { ...c, vibe, score };
   });
   scored.sort((a, b) => b.score - a.score);
 
