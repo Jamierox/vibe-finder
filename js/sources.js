@@ -126,7 +126,7 @@ function jsonp(url, ms = 10000) {
       cleanup();
       reject(new Error('Deezer unreachable'));
     };
-    script.src = `${url}${url.includes('?') ? '&' : '?'}output=jsonp&callback=${cb}`;
+    script.src = url.includes('itunes.apple.com') ? `${url}&callback=${cb}` : `${url}${url.includes('?') ? '&' : '?'}output=jsonp&callback=${cb}`;
     document.head.appendChild(script);
   });
 }
@@ -170,6 +170,24 @@ export async function dzArtistTop(artistId, limit = 5) {
 
 export async function dzTrackDetails(id) {
   return deezer(`/track/${id}`).catch(() => null);
+}
+
+// ---------- iTunes Search (free, no key; JSONP) — album, year, genre, artwork, preview ----------
+export async function itSearch(title, artist) {
+  const term = encodeURIComponent(`${title} ${artist}`);
+  const d = await cached(`it:${term}`, () => jsonp(`https://itunes.apple.com/search?term=${term}&entity=song&limit=5`, 8000).catch(() => null));
+  const list = d?.results || [];
+  const a = artist.toLowerCase();
+  const t = list.find((r) => r.artistName?.toLowerCase().includes(a) || a.includes(r.artistName?.toLowerCase())) || list[0];
+  if (!t) return null;
+  return {
+    album: t.collectionName,
+    releaseDate: t.releaseDate,
+    genre: t.primaryGenreName,
+    image: t.artworkUrl100?.replace('100x100bb', '600x600bb'),
+    preview: t.previewUrl,
+    durationMs: t.trackTimeMillis,
+  };
 }
 
 // ---------- ReccoBeats (free, no key; optional — everything works without it) ----------

@@ -23,16 +23,29 @@ Open ⚙️ Settings in the app:
 | What | Why | Where to get it |
 |---|---|---|
 | **Connect Spotify** | Learns your taste from your top artists/tracks, saves playlists | Button in Settings (uses Spotify's own login page) |
-| **AudD API token** | Recognises the song from the microphone | https://dashboard.audd.io/ |
+| **Shazam shortcut** (iPhone, free) | Recognises the song using the iPhone's built-in Shazam | See below |
+| AudD API token *(optional, paid after 300 requests)* | Alternative recogniser that records in the browser | https://dashboard.audd.io/ |
 | **Last.fm API key** | Similar songs and mood tags (much better results) | https://www.last.fm/api/account/create |
 | Last.fm username *(optional)* | Uses your Last.fm listening history too | your Last.fm profile |
 | Spotify data export *(optional)* | Imports your full listening history | Spotify → Account → Privacy → Download your data |
 
 Keys are stored only in your browser on your device (localStorage). Nothing is sent anywhere except to the service each key belongs to.
 
+## Free song recognition on iPhone (Shazam shortcut)
+
+iPhones include Shazam, and the free **Shortcuts** app can use it. Create this shortcut once:
+
+1. Shortcuts app → **+** → name it **Vibe Finder**.
+2. Add **Recognize Music**.
+3. Add **Text** containing *Shazam Media → Title*, a new line, then *Shazam Media → Artist*.
+4. Add **URL Encode**.
+5. Add **Open URLs** with `https://jamierox.github.io/vibe-finder/?q=` followed by the *URL Encoded Text* variable.
+
+The app's mic button runs the shortcut. You can also put the shortcut on your Home Screen, the Action Button or Back Tap. Results open in **Safari**, so enter your keys and connect Spotify in Safari: iOS keeps home-screen web apps' storage separate from Safari's.
+
 ## How the recommendations work
 
-1. **Recognise**: a ~10 s microphone clip is sent to AudD.
+1. **Recognise** with the iPhone's Shazam (via the shortcut) or, optionally, a ~10 s clip sent to AudD.
 2. **Gather candidates** from several free sources:
    - Last.fm similar tracks ("people who play this also play")
    - Last.fm similar artists → their best songs

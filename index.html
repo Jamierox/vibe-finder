@@ -38,7 +38,7 @@
         </button>
       </div>
       <p id="micStatus" class="mic-status">Tap to find the vibe</p>
-      <p id="micHint" class="hint">Hold your phone near the music for about 10 seconds.</p>
+      <p id="micHint" class="hint">Hold your phone near the music.</p>
 
       <button id="typeBtn" class="link-btn">or type a song instead</button>
       <form id="typeForm" class="type-form" hidden>
@@ -115,9 +115,28 @@
       </section>
 
       <section class="card">
-        <h3>Song recognition — AudD</h3>
-        <input id="auddToken" type="password" placeholder="AudD API token" autocomplete="off">
-        <p class="small muted">Free token at <a href="https://dashboard.audd.io/" target="_blank" rel="noopener">dashboard.audd.io</a>. Stays on this device only.</p>
+        <h3>Song recognition</h3>
+        <select id="method">
+          <option value="shortcut">iPhone Shazam shortcut (free)</option>
+          <option value="audd">AudD (300 free, then paid)</option>
+        </select>
+        <div id="shortcutBox" class="grid-gap">
+          <p class="small muted">The mic button runs a Shortcut that uses your iPhone's built-in Shazam, then opens Vibe Finder with the song. One-time setup in the <strong>Shortcuts</strong> app:</p>
+          <ol class="steps small">
+            <li>Tap <strong>+</strong> to make a new shortcut and name it <strong>Vibe Finder</strong>.</li>
+            <li>Add the action <strong>Recognize Music</strong>.</li>
+            <li>Add <strong>Text</strong>. In it, tap the variable <em>Shazam Media</em> and choose <strong>Title</strong>, press return for a new line, then add <em>Shazam Media</em> again and choose <strong>Artist</strong>.</li>
+            <li>Add <strong>URL Encode</strong> (it encodes the Text).</li>
+            <li>Add <strong>Open URLs</strong> and type <code>https://jamierox.github.io/vibe-finder/?q=</code> then insert the <em>URL Encoded Text</em> variable right after <code>q=</code>.</li>
+          </ol>
+          <input id="shortcutName" placeholder="Shortcut name" autocomplete="off">
+          <button type="button" id="testShortcut" class="btn ghost">Test the shortcut</button>
+          <p class="small muted">Tip: add the shortcut to your Home Screen, Action Button or Back Tap to recognise a song in one tap — it opens your results in Safari.</p>
+        </div>
+        <div id="auddBox" class="grid-gap" hidden>
+          <input id="auddToken" type="password" placeholder="AudD API token" autocomplete="off">
+          <p class="small muted">Token at <a href="https://dashboard.audd.io/" target="_blank" rel="noopener">dashboard.audd.io</a>. Stays on this device only.</p>
+        </div>
       </section>
 
       <section class="card">

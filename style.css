@@ -168,3 +168,8 @@ code { font-size: 12px; background: #2a2340; padding: 1px 5px; border-radius: 5p
   .mic-wrap { width: 210px; height: 210px; }
   .mic { width: 148px; height: 148px; }
 }
+
+select { width: 100%; background: var(--bg2); border: 1px solid var(--line); color: var(--text); border-radius: 12px; padding: 12px 14px; font-size: 16px; }
+.grid-gap { display: grid; gap: 8px; }
+.steps { margin: 0; padding-left: 20px; display: grid; gap: 6px; color: var(--text); }
+code { overflow-wrap: anywhere; }

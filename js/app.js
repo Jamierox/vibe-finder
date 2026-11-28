@@ -18,7 +18,9 @@ const state = {
 };
 
 // ---------------- settings ----------------
-const settings = () => store.get('settings', { auddToken: '', lastfmKey: '', lastfmUser: '' });
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const DEFAULTS = { method: IS_IOS ? 'shortcut' : 'audd', shortcutName: 'Vibe Finder', auddToken: '', lastfmKey: '', lastfmUser: '' };
+const settings = () => ({ ...DEFAULTS, ...store.get('settings', {}) });
 
 function toast(msg, ms = 3200) {
   const t = $('toast');
@@ -31,7 +33,8 @@ function toast(msg, ms = 3200) {
 function updateBanner() {
   const s = settings();
   const missing = [];
-  if (!s.auddToken) missing.push('an AudD token (to recognise songs)');
+  if (s.method === 'audd' && !s.auddToken) missing.push('an AudD token (to recognise songs)');
+  if (s.method === 'shortcut' && !store.get('shortcut_ok')) missing.push('the free Shazam shortcut (to recognise songs)');
   if (!s.lastfmKey) missing.push('a Last.fm key (for mood matching)');
   if (!spotify.isLoggedIn() && !combinedTaste().topArtists.length) missing.push('Spotify (for your taste)');
   const b = $('setupBanner');
@@ -164,6 +167,10 @@ async function importFiles(files) {
 function renderSettings() {
   const s = settings();
   $('auddToken').value = s.auddToken || '';
+  $('method').value = s.method;
+  $('shortcutName').value = s.shortcutName;
+  $('shortcutBox').hidden = s.method !== 'shortcut';
+  $('auddBox').hidden = s.method !== 'audd';
   $('lastfmKey').value = s.lastfmKey || '';
   $('lastfmUser').value = s.lastfmUser || '';
   const loggedIn = spotify.isLoggedIn();
@@ -203,6 +210,8 @@ function openSettings() {
 function saveSettings() {
   const prev = settings();
   const next = {
+    method: $('method').value,
+    shortcutName: $('shortcutName').value.trim() || DEFAULTS.shortcutName,
     auddToken: $('auddToken').value.trim(),
     lastfmKey: $('lastfmKey').value.trim(),
     lastfmUser: $('lastfmUser').value.trim(),
@@ -234,7 +243,14 @@ async function onMic() {
     return;
   }
   if (state.busy) return;
-  const { auddToken } = settings();
+  const { auddToken, method, shortcutName } = settings();
+  if (method === 'shortcut') {
+    // Runs the iPhone Shortcut, which uses the built-in Shazam and opens this app with the result.
+    setMicUi('working', 'Opening Shazam…', 'If nothing happens, set up the shortcut in Settings.');
+    setTimeout(() => setMicUi('idle', 'Tap to find the vibe', 'Uses your iPhone\'s built-in Shazam.'), 4000);
+    location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(shortcutName)}`;
+    return;
+  }
   if (!auddToken) {
     toast('Add your free AudD token first');
     openSettings();
@@ -374,10 +390,11 @@ async function showSong(song) {
   const loggedIn = spotify.isLoggedIn();
 
   // Fill in details: Spotify (id, art, album), Deezer (preview, BPM), Last.fm (about).
-  const [sp, dz, info] = await Promise.all([
+  const [sp, dz, info, it] = await Promise.all([
     loggedIn && !seed.spotifyId ? spotify.findTrack(seed.title, seed.artist).catch(() => null) : null,
     !seed.preview || !seed.image || !seed.deezerArtistId ? src.dzSearchTrack(seed.title, seed.artist) : null,
     lastfmKey ? src.lfmTrackInfo(seed.artist, seed.title, lastfmKey).catch(() => null) : null,
+    !seed.album || !seed.image ? src.itSearch(seed.title, seed.artist).catch(() => null) : null,
   ]);
   if (run !== state.runId) return;
   if (sp) {
@@ -407,6 +424,14 @@ async function showSong(song) {
     seed.releaseDate ||= d?.release_date;
     seed.album ||= d?.album?.title;
     seed.durationMs ||= d?.duration ? d.duration * 1000 : null;
+  }
+  if (it) {
+    seed.image ||= it.image;
+    seed.album ||= it.album;
+    seed.releaseDate ||= it.releaseDate;
+    seed.durationMs ||= it.durationMs;
+    seed.preview ||= it.preview;
+    if (it.genre && !(seed.genres || []).length) seed.genres = [it.genre];
   }
   if (info) {
     seed.album ||= info.album?.title;
@@ -619,6 +644,14 @@ function wire() {
     renderSettings();
     updateBanner();
   });
+  $('method').addEventListener('change', () => {
+    $('shortcutBox').hidden = $('method').value !== 'shortcut';
+    $('auddBox').hidden = $('method').value !== 'audd';
+  });
+  $('testShortcut').addEventListener('click', () => {
+    saveSettings();
+    location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(settings().shortcutName)}`;
+  });
   $('importFiles').addEventListener('change', (e) => e.target.files.length && importFiles([...e.target.files]));
   $('clearData').addEventListener('click', () => {
     if (!confirm('Clear keys, Spotify connection, taste profile and history from this device?')) return;
@@ -647,7 +680,24 @@ async function init() {
   // Refresh the Spotify taste profile every few days.
   const sp = store.get('taste_spotify');
   if (spotify.isLoggedIn() && (!sp || Date.now() - sp.updated > 3 * 864e5)) refreshSpotifyTaste(true);
+  // A song handed over by the Shazam shortcut: ?q=Title%0AArtist  (or ?title=…&artist=…)
+  const params = new URL(location.href).searchParams;
+  const q = params.get('q');
+  let title = params.get('title');
+  let artist = params.get('artist');
+  if (q && !title) {
+    const parts = q.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    [title, artist] = parts.length >= 2 ? parts : q.split(/\s+[—–]\s+|\s+by\s+/i);
+  }
+  if (title || artist) {
+    history.replaceState(null, '', location.pathname);
+    store.set('shortcut_ok', true);
+    if (title && artist) showSong({ title: title.trim(), artist: artist.trim() });
+    else toast('The shortcut sent an incomplete song name');
+  }
   updateBanner();
+  const s = settings();
+  if (s.method === 'shortcut') $('micHint').textContent = 'Uses your iPhone\'s built-in Shazam.';
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 
