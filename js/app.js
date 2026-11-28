@@ -673,6 +673,38 @@ async function resolveAndShow(text) {
   else toast(`Couldn't find "${text}" — try typing the song instead`, 5000);
 }
 
+// Reads a song handed over by the Shazam shortcut. Accepts ?q=Title%0AArtist, ?title=…&artist=…,
+// a bare ?Title%0AArtist, or the same in the #hash.
+function readSongFromUrl() {
+  const decode = (x) => {
+    try {
+      return decodeURIComponent(x.replace(/\+/g, ' '));
+    } catch {
+      return x;
+    }
+  };
+  const rawSearch = location.search.replace(/^\?/, '');
+  const rawHash = location.hash.replace(/^#/, '');
+  if (!rawSearch && !rawHash) return null;
+  if (/(^|&)(code|error|state)=/.test(rawSearch)) return null; // Spotify login redirect
+  const params = new URLSearchParams(rawSearch || rawHash);
+  let title = params.get('title');
+  let artist = params.get('artist');
+  let text = params.get('q') ?? params.get('song') ?? params.get('text');
+  if (!title && text == null) text = decode(rawSearch || rawHash).replace(/^(q|song|text)=/, '');
+  if (!title && text) {
+    // Some versions of Shortcuts encode twice; undo the extra layer.
+    if (/%[0-9a-f]{2}/i.test(text)) text = decode(text);
+    const parts = text.split(/\r?\n|\r/).map((x) => x.trim()).filter(Boolean);
+    if (parts.length >= 2) [title, artist] = parts;
+    else {
+      const m = parts[0]?.split(/\s+[—–-]\s+|\s+by\s+/i) || [];
+      [title, artist] = m.length >= 2 ? m : [parts[0], ''];
+    }
+  }
+  return { title: (title || '').trim(), artist: (artist || '').trim(), raw: decode(rawSearch || rawHash) };
+}
+
 async function init() {
   wire();
   $('familiarity').value = store.get('familiarity', '25');
@@ -690,19 +722,14 @@ async function init() {
   const sp = store.get('taste_spotify');
   if (spotify.isLoggedIn() && (!sp || Date.now() - sp.updated > 3 * 864e5)) refreshSpotifyTaste(true);
   // A song handed over by the Shazam shortcut: ?q=Title%0AArtist  (or ?title=…&artist=…)
-  const params = new URL(location.href).searchParams;
-  const q = params.get('q');
-  let title = params.get('title');
-  let artist = params.get('artist');
-  if (q && !title) {
-    const parts = q.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
-    [title, artist] = parts.length >= 2 ? parts : q.split(/\s+[—–]\s+|\s+by\s+/i);
-  }
-  if (title || artist) {
+  const received = readSongFromUrl();
+  if (received) {
     history.replaceState(null, '', location.pathname);
     store.set('shortcut_ok', true);
-    if (title && artist) showSong({ title: title.trim(), artist: artist.trim() });
-    else resolveAndShow((title || artist).trim());
+    const { title, artist, raw } = received;
+    if (title && artist) showSong({ title, artist });
+    else if (title || artist) resolveAndShow(title || artist);
+    else toast(`The shortcut opened the app but sent no song (got: "${raw || 'nothing'}")`, 9000);
   }
   updateBanner();
   const s = settings();
