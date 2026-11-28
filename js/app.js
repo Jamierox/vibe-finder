@@ -664,6 +664,15 @@ function wire() {
   });
 }
 
+// Only a song name arrived (e.g. the shortcut sent no artist): look the song up to find the artist.
+async function resolveAndShow(text) {
+  setMicUi('working', 'Looking up the song…', text);
+  const hit = await src.itLookup(text).catch(() => null);
+  setMicUi('idle', 'Tap to find the vibe', '');
+  if (hit) showSong(hit);
+  else toast(`Couldn't find "${text}" — try typing the song instead`, 5000);
+}
+
 async function init() {
   wire();
   $('familiarity').value = store.get('familiarity', '25');
@@ -693,7 +702,7 @@ async function init() {
     history.replaceState(null, '', location.pathname);
     store.set('shortcut_ok', true);
     if (title && artist) showSong({ title: title.trim(), artist: artist.trim() });
-    else toast('The shortcut sent an incomplete song name');
+    else resolveAndShow((title || artist).trim());
   }
   updateBanner();
   const s = settings();

@@ -190,6 +190,17 @@ export async function itSearch(title, artist) {
   };
 }
 
+// Finds the most likely song for free text such as a title, or "Title by Artist".
+export async function itLookup(text) {
+  const term = encodeURIComponent(text.replace(/\s+by\s+/i, ' '));
+  const d = await jsonp(`https://itunes.apple.com/search?term=${term}&entity=song&limit=1`, 8000).catch(() => null);
+  const t = d?.results?.[0];
+  if (t) return { title: t.trackName, artist: t.artistName };
+  const dz = await deezer(`/search?q=${term}&limit=1`).catch(() => null);
+  const x = dz?.data?.[0];
+  return x ? { title: x.title_short || x.title, artist: x.artist?.name } : null;
+}
+
 // ---------- ReccoBeats (free, no key; optional — everything works without it) ----------
 async function recco(path) {
   return cached(`rb:${path}`, async () => {
