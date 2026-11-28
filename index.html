@@ -93,6 +93,7 @@
         </div>
       </div>
 
+      <p id="aiStatus" class="ai-status" hidden></p>
       <p id="loading" class="loading"><span class="spinner"></span><span id="loadingText">Finding songs…</span></p>
       <ol id="list" class="tracks"></ol>
 
@@ -158,6 +159,27 @@
         <p class="small muted">Free key at <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">last.fm/api/account/create</a> (only the name field matters). Stays on this device only.</p>
         <input id="lastfmUser" placeholder="Last.fm username (optional)" autocomplete="off">
         <p class="small muted">Optional: if your Spotify is linked to Last.fm, your listening history there is used too.</p>
+      </section>
+
+      <section class="card">
+        <h3>AI curator <span class="muted small">(optional)</span></h3>
+        <p class="small muted">A language model re-orders your list by feeling — emotion, energy, pace, groove — and can add songs it knows fit better. It learns from your 👍 / 👎 too.</p>
+        <select id="aiProvider">
+          <option value="off">Off</option>
+          <option value="gemini">Google Gemini — free API key</option>
+          <option value="claude">Claude — paid API key, best results</option>
+        </select>
+        <div id="aiFields" class="grid-gap" hidden>
+          <input id="aiKey" type="password" placeholder="API key" autocomplete="off">
+          <p class="small muted">Get a key at <a id="aiKeyLink" href="#" target="_blank" rel="noopener"></a>. Stays on this device; songs you search are sent to that AI provider.</p>
+          <input id="aiModel" placeholder="Model" autocomplete="off">
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>Your ratings</h3>
+        <p id="feedbackStatus" class="small muted"></p>
+        <div class="row"><button type="button" id="clearFeedback" class="btn ghost small-btn">Forget my ratings</button></div>
       </section>
 
       <section class="card">

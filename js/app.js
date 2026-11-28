@@ -3,7 +3,9 @@ import { store } from './store.js';
 import * as spotify from './spotify.js';
 import { recordClip, identify } from './recognize.js';
 import * as src from './sources.js';
-import { findSimilar, rank, reasonFor, tasteTags, describeVibe } from './engine.js';
+import { findSimilar, rank, reasonFor, tasteTags, describeVibe, addAudioFeatures, trackKey } from './engine.js';
+import * as feedback from './feedback.js';
+import { curate, AI_DEFAULTS } from './ai.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s = '') => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -19,7 +21,7 @@ const state = {
 
 // ---------------- settings ----------------
 const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const DEFAULTS = { method: IS_IOS ? 'shortcut' : 'audd', shortcutName: 'Vibe Finder', auddToken: '', lastfmKey: '', lastfmUser: '' };
+const DEFAULTS = { method: IS_IOS ? 'shortcut' : 'audd', shortcutName: 'Vibe Finder', auddToken: '', lastfmKey: '', lastfmUser: '', aiProvider: 'off', aiKey: '', aiModel: '' };
 const settings = () => ({ ...DEFAULTS, ...store.get('settings', {}) });
 
 function toast(msg, ms = 3200) {
@@ -171,6 +173,12 @@ function renderSettings() {
   $('auddToken').value = s.auddToken || '';
   $('method').value = s.method;
   $('shortcutName').value = s.shortcutName;
+  $('aiProvider').value = s.aiProvider;
+  $('aiKey').value = s.aiKey || '';
+  $('aiModel').value = s.aiModel || '';
+  renderAiHelp();
+  const n = feedback.allFeedback().length;
+  $('feedbackStatus').textContent = n ? `${n} rating${n === 1 ? '' : 's'} saved — they shape every new list.` : 'No ratings yet. Use 👍 / 👎 on suggestions.';
   $('shortcutBox').hidden = s.method !== 'shortcut';
   $('auddBox').hidden = s.method !== 'audd';
   $('lastfmKey').value = s.lastfmKey || '';
@@ -204,6 +212,17 @@ function renderSettings() {
       .join('') + tagChips;
 }
 
+function renderAiHelp() {
+  const p = $('aiProvider').value;
+  $('aiFields').hidden = p === 'off';
+  const d = AI_DEFAULTS[p];
+  if (d) {
+    $('aiModel').placeholder = `Model (default ${d.model})`;
+    $('aiKeyLink').href = d.keyUrl;
+    $('aiKeyLink').textContent = new URL(d.keyUrl).host;
+  }
+}
+
 function openSettings() {
   renderSettings();
   $('settings').showModal();
@@ -215,6 +234,9 @@ function saveSettings() {
     method: $('method').value,
     shortcutName: $('shortcutName').value.trim() || DEFAULTS.shortcutName,
     auddToken: $('auddToken').value.trim(),
+    aiProvider: $('aiProvider').value,
+    aiKey: $('aiKey').value.trim(),
+    aiModel: $('aiModel').value.trim(),
     lastfmKey: $('lastfmKey').value.trim(),
     lastfmUser: $('lastfmUser').value.trim(),
   };
@@ -391,6 +413,8 @@ async function showSong(song) {
   $('pager').hidden = true;
   $('regen').hidden = true;
   state.ranked = [];
+  state.ai = null;
+  setAiStatus(null);
   renderLevels();
   setLoading('Getting song details…');
   renderNow(seed);
@@ -459,9 +483,21 @@ async function showSong(song) {
     const res = await findSimilar(seed, { lastfmKey, taste, onProgress: (t) => run === state.runId && setLoading(t) });
     if (run !== state.runId) return;
     renderVibe(res.vibe.moods.length || res.vibe.genres.length ? res.vibe : describeVibe(res.seedTags, res.features), res.features, about);
+    seed.features = res.features || null;
+    state.seedTags = res.seedTags;
     state.candidates = res.candidates;
+    state.ai = null;
+    // Measure how the candidates actually sound (needs Spotify for track IDs).
+    if (spotify.isLoggedIn()) {
+      await addAudioFeatures(res.candidates, {
+        findSpotifyId: cachedSpotifyId,
+        onProgress: (t) => run === state.runId && setLoading(t),
+      });
+      if (run !== state.runId) return;
+    }
     rankAll();
     renderPage(0);
+    if (aiEnabled()) runAI(run);
     setLoading(null);
     if (!res.candidates.length) {
       $('list').innerHTML = `<li class="muted">No similar songs found${lastfmKey ? '' : ' — adding a free Last.fm key in Settings gives much better results'}.</li>`;
@@ -525,12 +561,146 @@ function confirmRegen(yes) {
   store.set('level', i);
   renderLevels(i);
   stopPreview();
+  state.ai = null;
   rankAll();
   renderPage(0);
+  if (aiEnabled()) runAI(state.runId);
 }
 
 function rankAll() {
-  state.ranked = rank(state.candidates, { familiarity: LEVELS[currentLevel()].f, seedArtist: state.seed.artist, limit: 60 });
+  const prefs = feedback.preferences();
+  state.engineRanked = rank(state.candidates, {
+    familiarity: LEVELS[currentLevel()].f,
+    seedArtist: state.seed.artist,
+    limit: 60,
+    seedFeatures: state.seed.features,
+    prefs,
+  });
+  if (!state.ai) {
+    state.ranked = state.engineRanked;
+    return;
+  }
+  // AI order first, then the rest of the engine's list.
+  const seen = new Set();
+  const list = [];
+  for (const t of state.ai) {
+    const k = trackKey(t.title, t.artist);
+    if (seen.has(k) || prefs.disliked.has(k)) continue;
+    seen.add(k);
+    list.push(t);
+  }
+  for (const t of state.engineRanked) {
+    const k = trackKey(t.title, t.artist);
+    if (!seen.has(k)) {
+      seen.add(k);
+      list.push(t);
+    }
+  }
+  state.ranked = list.slice(0, 60);
+}
+
+// Spotify track IDs are remembered so repeat searches are fast.
+async function cachedSpotifyId(title, artist) {
+  const ids = store.get('sp_ids', {});
+  const k = trackKey(title, artist);
+  if (k in ids) return ids[k] || null;
+  const t = await spotify.findTrack(title, artist).catch(() => undefined);
+  if (t === undefined) return null; // network error: don't cache
+  const fresh = store.get('sp_ids', {});
+  fresh[k] = t?.id || '';
+  const keys = Object.keys(fresh);
+  if (keys.length > 3000) keys.slice(0, 500).forEach((x) => delete fresh[x]);
+  store.set('sp_ids', fresh);
+  return t?.id || null;
+}
+
+const aiEnabled = () => {
+  const s = settings();
+  return s.aiProvider !== 'off' && !!s.aiKey;
+};
+
+async function runAI(run) {
+  const s = settings();
+  setAiStatus('working', 'AI curator is listening for the feeling…');
+  try {
+    const pool = state.engineRanked.slice(0, 45);
+    const picks = await curate({
+      provider: s.aiProvider,
+      apiKey: s.aiKey,
+      model: s.aiModel,
+      seed: state.seed,
+      seedTags: state.seedTags,
+      seedFeatures: state.seed.features,
+      candidates: pool,
+      taste: combinedTaste(),
+      feedback: feedback.summaryForAI(),
+      level: LEVELS[currentLevel()].label,
+    });
+    if (run !== state.runId) return;
+    // New songs the AI suggested must exist: confirm each on Deezer (also gives cover + preview).
+    const extras = picks.filter((p) => p.candidate < 0 || !pool[p.candidate]).slice(0, 12);
+    const verified = new Map();
+    await Promise.all(
+      extras.map(async (p) => {
+        const dz = await src.dzSearchTrack(p.title, p.artist).catch(() => null);
+        const a = p.artist.toLowerCase();
+        if (dz && (dz.artist?.toLowerCase().includes(a) || a.includes(dz.artist?.toLowerCase())))
+          verified.set(p, { title: dz.title, artist: dz.artist, image: dz.image, preview: dz.preview, deezerId: dz.deezerId, sources: { ai: 1 }, tags: {}, why: p.why, aiPick: true });
+      }),
+    );
+    if (run !== state.runId) return;
+    state.ai = picks
+      .map((p) => (p.candidate >= 0 && pool[p.candidate] ? { ...pool[p.candidate], why: p.why, aiPick: true } : verified.get(p)))
+      .filter(Boolean);
+    if (!state.ai.length) throw new Error('the AI returned no usable songs');
+    rankAll();
+    renderPage(0);
+    setAiStatus('done', `✦ Curated by ${s.aiProvider === 'claude' ? 'Claude' : 'Gemini'}`);
+  } catch (e) {
+    if (run !== state.runId) return;
+    setAiStatus('error', `AI curator unavailable (${e.message}). Showing the standard list.`);
+  }
+}
+
+function setAiStatus(kind, text) {
+  const el = $('aiStatus');
+  el.hidden = !kind;
+  el.className = `ai-status ${kind || ''}`;
+  el.textContent = text || '';
+}
+
+function rated(t) {
+  const k = trackKey(t.title, t.artist);
+  const s = trackKey(state.seed.title, state.seed.artist);
+  return feedback.allFeedback().find((f) => f.key === k && f.seedKey === s)?.rating || 0;
+}
+
+function onRate(li, t, rating) {
+  feedback.rate(state.seed, t, rating);
+  li.querySelectorAll('.rate button').forEach((b) => b.classList.toggle('on', (b.dataset.act === 'up') === rating > 0));
+  li.nextElementSibling?.classList.contains('reasons') && li.nextElementSibling.remove();
+  if (rating > 0) {
+    toast('Noted — more like this');
+    return;
+  }
+  li.insertAdjacentHTML(
+    'afterend',
+    `<li class="reasons" data-for="${li.dataset.n}"><span>What's off?</span>${feedback.REASONS.map((r) => `<button type="button" data-reason="${r.id}">${r.label}</button>`).join('')}<button type="button" data-reason="" class="skip">Skip</button></li>`,
+  );
+}
+
+function onReason(row, reason) {
+  const n = Number(row.dataset.for);
+  const t = state.ranked[n];
+  if (reason) feedback.setReason(state.seed, t, reason);
+  const li = document.querySelector(`.track[data-n="${n}"]`);
+  row.remove();
+  li?.classList.add('leaving');
+  setTimeout(() => {
+    state.ranked.splice(n, 1);
+    renderPage(state.page);
+  }, 380);
+  toast('Got it — your next lists will avoid this');
 }
 
 const trackRow = (t, n) => `<li class="track" data-n="${n}" style="--i:${n % PAGE}">
@@ -544,6 +714,10 @@ const trackRow = (t, n) => `<li class="track" data-n="${n}" style="--i:${n % PAG
       <div class="t">${esc(t.title)}</div>
       <div class="a">${esc(t.artist)}</div>
       <div class="why">${esc(reasonFor(t))}</div>
+    </div>
+    <div class="rate">
+      <button type="button" data-act="up" class="${rated(t) > 0 ? 'on' : ''}" aria-label="Good match"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M2 21h4V9H2v12Zm20-11a2 2 0 0 0-2-2h-6.3l1-4.6v-.3c0-.4-.2-.8-.4-1.1L13.2 1 6.6 7.6c-.4.4-.6.9-.6 1.4v10a2 2 0 0 0 2 2h9c.8 0 1.5-.5 1.8-1.2l3-7.1c.1-.2.2-.5.2-.7v-2Z"/></svg></button>
+      <button type="button" data-act="down" class="${rated(t) < 0 ? 'on' : ''}" aria-label="Not a match"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M22 3h-4v12h4V3ZM2 14a2 2 0 0 0 2 2h6.3l-1 4.6v.3c0 .4.2.8.4 1.1l1.1 1 6.6-6.6c.4-.4.6-.9.6-1.4V5a2 2 0 0 0-2-2H7c-.8 0-1.5.5-1.8 1.2l-3 7.1c-.1.2-.2.5-.2.7v2Z"/></svg></button>
     </div>
     <a class="open" href="${esc(spotifyUrl(t))}" target="_blank" rel="noopener" aria-label="Open ${esc(t.title)} in Spotify">
       <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4.6 14.4a.6.6 0 0 1-.9.2c-2.4-1.5-5.4-1.8-8.9-1a.6.6 0 1 1-.3-1.2c3.8-.9 7.2-.5 9.9 1.1.3.2.4.6.2.9Zm1.2-2.7a.8.8 0 0 1-1.1.3c-2.7-1.7-6.9-2.2-10.2-1.2a.8.8 0 1 1-.4-1.5c3.7-1.1 8.4-.6 11.5 1.3.4.3.5.8.2 1.1Zm.1-2.8C14.7 9 9.4 8.8 6.3 9.7a1 1 0 1 1-.6-1.8c3.5-1.1 9.4-.9 13.1 1.3a1 1 0 0 1-.9 1.7Z"/></svg>
@@ -709,6 +883,15 @@ function wire() {
   $('prevPage').addEventListener('click', () => goPage(-1));
   $('nextPage').addEventListener('click', () => goPage(1));
   $('list').addEventListener('click', (e) => {
+    const reasonBtn = e.target.closest('[data-reason]');
+    if (reasonBtn) return onReason(reasonBtn.closest('.reasons'), reasonBtn.dataset.reason);
+    const rateBtn = e.target.closest('[data-act="up"], [data-act="down"]');
+    if (rateBtn) {
+      const li = rateBtn.closest('.track');
+      const t = state.ranked[Number(li.dataset.n)];
+      if (t) onRate(li, t, rateBtn.dataset.act === 'up' ? 1 : -1);
+      return;
+    }
     const btn = e.target.closest('[data-act="play"]');
     if (!btn) return;
     const li = btn.closest('.track');
@@ -736,6 +919,12 @@ function wire() {
     store.remove('taste_spotify');
     renderSettings();
     updateBanner();
+  });
+  $('aiProvider').addEventListener('change', renderAiHelp);
+  $('clearFeedback').addEventListener('click', () => {
+    if (!confirm('Forget all your ratings?')) return;
+    feedback.clearFeedback();
+    renderSettings();
   });
   $('method').addEventListener('change', () => {
     $('shortcutBox').hidden = $('method').value !== 'shortcut';

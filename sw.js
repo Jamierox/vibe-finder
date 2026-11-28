@@ -1,8 +1,8 @@
 // Caches the app itself so it opens instantly; music APIs always go to the network.
-const VERSION = 'vf-v5';
+const VERSION = 'vf-v6';
 const SHELL = [
   './', 'index.html', 'style.css', 'manifest.webmanifest',
-  'js/app.js', 'js/config.js', 'js/store.js', 'js/spotify.js', 'js/recognize.js', 'js/sources.js', 'js/engine.js',
+  'js/app.js', 'js/config.js', 'js/store.js', 'js/spotify.js', 'js/recognize.js', 'js/sources.js', 'js/engine.js', 'js/feedback.js', 'js/ai.js',
   'icons/icon-192.png', 'icons/apple-touch-icon.png',
 ];
 

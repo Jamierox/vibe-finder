@@ -243,11 +243,30 @@ export async function rbAudioFeatures(spotifyId) {
   return Object.fromEntries(pick.filter((k) => typeof f[k] === 'number').map((k) => [k, f[k]]));
 }
 
+const FEATURE_KEYS = ['energy', 'valence', 'danceability', 'acousticness', 'instrumentalness', 'tempo', 'loudness', 'speechiness'];
+const pickFeatures = (f) => Object.fromEntries(FEATURE_KEYS.filter((k) => typeof f[k] === 'number').map((k) => [k, f[k]]));
+
+// Audio features for many Spotify track IDs at once. Returns { spotifyId: features }.
+export async function rbAudioFeaturesMany(spotifyIds) {
+  const out = {};
+  const ids = [...new Set(spotifyIds.filter(Boolean))];
+  for (let i = 0; i < ids.length; i += 40) {
+    const chunk = ids.slice(i, i + 40);
+    const d = await recco(`/audio-features?ids=${chunk.join(',')}`).catch(() => null);
+    const rows = d?.content || [];
+    rows.forEach((f, j) => {
+      const sid = (f.href || '').match(/track\/([^/?#]+)/)?.[1] || (rows.length === chunk.length ? chunk[j] : null);
+      if (sid) out[sid] = pickFeatures(f);
+    });
+  }
+  return out;
+}
+
 export async function rbRecommendations(spotifyId, size = 40) {
   const d = await recco(`/track/recommendation?size=${size}&seeds=${spotifyId}`).catch(() => null);
   return (d?.content || [])
     .map((t) => {
-      const sid = (t.href || '').match(/track\/([A-Za-z0-9]+)/)?.[1] || null;
+      const sid = (t.href || '').match(/track\/([^/?#]+)/)?.[1] || null;
       return {
         title: t.trackTitle || t.title || t.name,
         artist: (t.artists || []).map((a) => a.name).join(', ').split(', ')[0],

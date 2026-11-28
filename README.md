@@ -43,6 +43,11 @@ iPhones include Shazam, and the free **Shortcuts** app can use it. Create this s
 
 The app's mic button runs the shortcut. You can also put the shortcut on your Home Screen, the Action Button or Back Tap. Results open in **Safari**, so enter your keys and connect Spotify in Safari: iOS keeps home-screen web apps' storage separate from Safari's.
 
+## Ratings and the AI curator
+
+- **👍 / 👎 on any suggestion.** A 👎 asks what's off (too dancey, too slow, too sad, too happy, wrong genre/language, not my taste). Ratings are stored on your device and shape every later list: disliked songs never come back, and the reasons become rules (e.g. "don't suggest songs much more danceable than the one I searched").
+- **AI curator (optional).** In Settings, pick **Google Gemini** (free API key from aistudio.google.com) or **Claude** (paid API key). The model re-orders the list by feeling (emotion, energy, pace, groove, structure), reads your ratings, and may add songs it knows fit better; every added song is checked on Deezer so made-up titles are dropped.
+
 ## How the recommendations work
 
 1. **Recognise** with the iPhone's Shazam (via the shortcut) or, optionally, a ~10 s clip sent to AudD.
@@ -52,9 +57,10 @@ The app's mic button runs the shortcut. You can also put the shortcut on your Ho
    - Deezer artist radio and related artists
    - ReccoBeats recommendations (when available)
    - Last.fm top songs for the song's main mood and genre tags (for discovery)
-3. **Score the vibe**: compare the mood/genre tag profile of every candidate with the recognised song (mood words such as *chill, melancholic, euphoric* count more than genres).
-4. **Personalise**: build a tag profile from your favourite artists. Candidates that fit your taste get a boost. Songs you already know are pushed down unless you slide towards *Familiar*.
-5. **Diversify**: at most two songs per artist.
+3. **Measure the sound**: danceability, energy, happiness, acousticness and tempo for the song and the top candidates (ReccoBeats, via Spotify track IDs), so a dance banger isn't matched to a mid-tempo romantic song.
+4. **Score the vibe**: compare the mood/genre tag profile of every candidate with the recognised song (mood words such as *chill, melancholic, euphoric* count more than genres).
+5. **Personalise**: build a tag profile from your favourite artists. Candidates that fit your taste get a boost. Songs you already know are pushed down unless you slide towards *Familiar*.
+6. **Diversify**: at most two songs per artist.
 
 ## Files
 

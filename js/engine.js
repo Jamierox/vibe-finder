@@ -1,6 +1,7 @@
 // Recommendation engine: gathers candidates from several free sources, scores how close their
 // mood is to the recognised song, then mixes in the listener's taste.
 import * as src from './sources.js';
+import { adjustment } from './feedback.js';
 
 export const MOOD_WORDS = new Set([
   'chill', 'chillout', 'mellow', 'relaxing', 'calm', 'peaceful', 'soothing', 'sad', 'melancholic', 'melancholy', 'melancolia',
@@ -245,19 +246,68 @@ export async function findSimilar(seed, { lastfmKey, taste, onProgress } = {}) {
   return { seedTags, features, vibe, candidates };
 }
 
+// How close two songs *sound*: groove, energy, mood, tempo, acoustic vs produced.
+const FEATURE_WEIGHTS = { danceability: 1.3, energy: 1.1, valence: 1.0, acousticness: 0.6, instrumentalness: 0.25, speechiness: 0.35 };
+export function soundSimilarity(a, b) {
+  if (!a || !b) return null;
+  let sum = 0;
+  let wsum = 0;
+  for (const [k, w] of Object.entries(FEATURE_WEIGHTS)) {
+    if (typeof a[k] !== 'number' || typeof b[k] !== 'number') continue;
+    sum += w * Math.abs(a[k] - b[k]);
+    wsum += w;
+  }
+  if (typeof a.tempo === 'number' && typeof b.tempo === 'number' && a.tempo > 0 && b.tempo > 0) {
+    // Half/double time feels similar, so compare against the closest of those.
+    const d = Math.min(Math.abs(a.tempo - b.tempo), Math.abs(a.tempo - 2 * b.tempo), Math.abs(2 * a.tempo - b.tempo));
+    sum += 0.9 * Math.min(1, d / 45);
+    wsum += 0.9;
+  }
+  if (!wsum) return null;
+  return Math.max(0, 1 - (sum / wsum) * 2.6);
+}
+
 /**
- * Orders candidates. familiarity: 0 = only new discoveries … 1 = lean on artists you already love.
+ * Looks up measured audio features for the strongest candidates (needs Spotify IDs, found through
+ * `findSpotifyId`), so songs can be compared by how they actually sound.
  */
-export function rank(candidates, { familiarity = 0.3, seedArtist = '', limit = 60 } = {}) {
+export async function addAudioFeatures(candidates, { findSpotifyId, limit = 45, onProgress } = {}) {
+  const top = candidates.slice(0, limit);
+  if (findSpotifyId) {
+    onProgress?.('Measuring tempo, energy and groove…');
+    await pool(
+      top.filter((c) => !c.spotifyId),
+      3,
+      async (c) => (c.spotifyId = await findSpotifyId(c.title, c.artist)),
+    );
+  }
+  const feats = await src.rbAudioFeaturesMany(top.map((c) => c.spotifyId)).catch(() => ({}));
+  for (const c of top) if (c.spotifyId && feats[c.spotifyId]) c.features = feats[c.spotifyId];
+  return top.filter((c) => c.features).length;
+}
+
+/**
+ * Orders candidates. familiarity: 0 = only new discoveries … 1 = lean on songs and artists you already love.
+ * seedFeatures enables sound matching; prefs (from feedback.js) applies what your ratings taught it.
+ */
+export function rank(candidates, { familiarity = 0.3, seedArtist = '', limit = 60, seedFeatures = null, prefs = null } = {}) {
   const f = familiarity;
-  const scored = candidates.map((c) => {
-    // Vibe = how strongly the sources link it to the song + how close its moods/genres are.
-    const vibe = 0.45 * c.sim + 0.45 * c.mood + 0.1 * c.tasteMatch;
-    let score = vibe + (f - 0.3) * 0.3 * c.fav;
+  const scored = [];
+  for (const c of candidates) {
+    if (prefs?.disliked.has(trackKey(c.title, c.artist))) continue;
+    const sound = seedFeatures && c.features ? soundSimilarity(seedFeatures, c.features) : null;
+    // Vibe = sources linking it to the song + matching moods/genres + (when measured) matching sound.
+    let vibe =
+      sound == null
+        ? 0.45 * c.sim + 0.45 * c.mood + 0.1 * c.tasteMatch
+        : 0.3 * c.sim + 0.3 * c.mood + 0.33 * sound + 0.07 * c.tasteMatch;
+    // A song that sounds very different (e.g. a dance banger vs a mid-tempo romantic song) drops hard.
+    if (sound != null && sound < 0.35) vibe *= 0.6 + sound;
+    let score = vibe + (f - 0.3) * 0.3 * c.fav + adjustment(c, prefs, seedFeatures);
     if (c.known) score *= [0.3, 0.6, 0.9, 1.1][Math.round(f * 3)];
     else if (f >= 0.99 && c.fav === 0) score *= 0.85;
-    return { ...c, vibe, score };
-  });
+    scored.push({ ...c, sound, vibe, score });
+  }
   scored.sort((a, b) => b.score - a.score);
 
   const perArtist = {};
@@ -275,7 +325,9 @@ export function rank(candidates, { familiarity = 0.3, seedArtist = '', limit = 6
 }
 
 export function reasonFor(c) {
+  if (c.why) return c.why;
   const bits = [];
+  if (c.sound != null && c.sound > 0.7) bits.push('same energy & pace');
   if (c.sharedTags?.length) bits.push(c.sharedTags.join(' · '));
   if (c.fav > 0.25) bits.push('artist you love');
   else if (!c.known && c.fav === 0) bits.push('new to you');
