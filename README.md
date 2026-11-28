@@ -1,2 +1,72 @@
-# vibe-finder
-Recognises songs and suggests song with similar vibe
+# Vibe Finder
+
+Tap the mic, let it hear the song that's playing, and get:
+
+- **The song**: title, artist, album, year, length, BPM, label, a short description and a 30-second preview.
+- **Its vibe**: mood and genre tags (e.g. *dreamy · chill · psychedelic*), plus energy / happiness / danceability bars when available.
+- **About 30 songs with the same vibe**, ranked by how close their mood is and nudged by your own taste. A **Brand new ↔ Familiar** slider decides whether to lean towards discoveries or artists you already love.
+- **Open in Spotify** for any song, or **Save as Spotify playlist** for the whole list.
+
+It is a web app (PWA): no App Store, no APK. It works on iPhone and Android.
+
+Live at **https://jamierox.github.io/vibe-finder/**
+
+## Install on your phone
+
+- **iPhone:** open the link in **Safari** → Share → **Add to Home Screen**.
+- **Android:** open the link in **Chrome** → ⋮ menu → **Add to Home screen** / **Install app**.
+
+## One-time setup (all free)
+
+Open ⚙️ Settings in the app:
+
+| What | Why | Where to get it |
+|---|---|---|
+| **Connect Spotify** | Learns your taste from your top artists/tracks, saves playlists | Button in Settings (uses Spotify's own login page) |
+| **AudD API token** | Recognises the song from the microphone | https://dashboard.audd.io/ |
+| **Last.fm API key** | Similar songs and mood tags (much better results) | https://www.last.fm/api/account/create |
+| Last.fm username *(optional)* | Uses your Last.fm listening history too | your Last.fm profile |
+| Spotify data export *(optional)* | Imports your full listening history | Spotify → Account → Privacy → Download your data |
+
+Keys are stored only in your browser on your device (localStorage). Nothing is sent anywhere except to the service each key belongs to.
+
+## How the recommendations work
+
+1. **Recognise**: a ~10 s microphone clip is sent to AudD.
+2. **Gather candidates** from several free sources:
+   - Last.fm similar tracks ("people who play this also play")
+   - Last.fm similar artists → their best songs
+   - Deezer artist radio and related artists
+   - ReccoBeats recommendations (when available)
+   - Last.fm top songs for the song's main mood and genre tags (for discovery)
+3. **Score the vibe**: compare the mood/genre tag profile of every candidate with the recognised song (mood words such as *chill, melancholic, euphoric* count more than genres).
+4. **Personalise**: build a tag profile from your favourite artists. Candidates that fit your taste get a boost. Songs you already know are pushed down unless you slide towards *Familiar*.
+5. **Diversify**: at most two songs per artist.
+
+## Files
+
+```
+index.html            page layout
+style.css             styling
+js/app.js             UI and flow
+js/recognize.js       microphone recording + AudD
+js/sources.js         Last.fm, Deezer, ReccoBeats clients
+js/engine.js          candidate gathering, mood scoring, ranking
+js/spotify.js         Spotify login (PKCE, no client secret) + API
+js/config.js          Spotify Client ID and redirect URI
+sw.js                 offline cache for the app itself
+```
+
+## Spotify developer settings
+
+- App type: **Web API**
+- Redirect URI: `https://jamierox.github.io/vibe-finder/` (add `http://127.0.0.1:5173/` for local testing)
+- Development mode allows up to 5 users. Add each person's Spotify email under **User Management**.
+
+## Run locally
+
+```
+python3 -m http.server 5173 --bind 127.0.0.1
+```
+
+then open http://127.0.0.1:5173/

@@ -1,0 +1,654 @@
+import { RECORD_SECONDS } from './config.js';
+import { store } from './store.js';
+import * as spotify from './spotify.js';
+import { recordClip, identify } from './recognize.js';
+import * as src from './sources.js';
+import { findSimilar, rank, reasonFor, tasteTags, describeVibe } from './engine.js';
+
+const $ = (id) => document.getElementById(id);
+const esc = (s = '') => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+const state = {
+  recording: null, // AbortController while listening
+  busy: false,
+  seed: null,
+  candidates: [],
+  shown: [],
+  runId: 0,
+};
+
+// ---------------- settings ----------------
+const settings = () => store.get('settings', { auddToken: '', lastfmKey: '', lastfmUser: '' });
+
+function toast(msg, ms = 3200) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove('show'), ms);
+}
+
+function updateBanner() {
+  const s = settings();
+  const missing = [];
+  if (!s.auddToken) missing.push('an AudD token (to recognise songs)');
+  if (!s.lastfmKey) missing.push('a Last.fm key (for mood matching)');
+  if (!spotify.isLoggedIn() && !combinedTaste().topArtists.length) missing.push('Spotify (for your taste)');
+  const b = $('setupBanner');
+  b.hidden = !missing.length;
+  if (missing.length) b.innerHTML = `To get started add ${missing.join(', ')}. <button id="openSetup">Open settings</button>`;
+  $('openSetup')?.addEventListener('click', openSettings);
+}
+
+// ---------------- taste profile ----------------
+function normWeights(w = {}) {
+  const max = Math.max(...Object.values(w), 0);
+  if (!max) return {};
+  return Object.fromEntries(Object.entries(w).map(([k, v]) => [k, v / max]));
+}
+
+function combinedTaste() {
+  const sources = ['taste_spotify', 'taste_lastfm', 'taste_import'].map((k) => store.get(k)).filter(Boolean);
+  const artistWeight = {};
+  const knownTracks = {};
+  for (const s of sources) {
+    for (const [k, v] of Object.entries(normWeights(s.artistWeight))) artistWeight[k] = (artistWeight[k] || 0) + v;
+    Object.assign(knownTracks, s.knownTracks || {});
+  }
+  const topArtists = Object.entries(artistWeight)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k]) => k);
+  const tagCache = store.get('taste_tags');
+  const sig = topArtists.slice(0, 20).join('|');
+  return { artistWeight, knownTracks, topArtists, tags: tagCache?.sig === sig ? tagCache.tags : null, sig, sources: sources.length };
+}
+
+let tagJob = null;
+async function ensureTasteTags() {
+  const t = combinedTaste();
+  const key = settings().lastfmKey;
+  if (t.tags || !key || !t.topArtists.length) return t;
+  if (!tagJob)
+    tagJob = tasteTags(t.topArtists, key)
+      .then((tags) => store.set('taste_tags', { sig: t.sig, tags }))
+      .catch(() => {})
+      .finally(() => (tagJob = null));
+  await tagJob;
+  return combinedTaste();
+}
+
+async function refreshSpotifyTaste(quiet = false) {
+  try {
+    if (!quiet) toast('Reading your Spotify taste…');
+    const taste = await spotify.loadTaste();
+    store.set('taste_spotify', taste);
+    if (!quiet) toast(`Got it — ${taste.topArtists.length} artists, ${Object.keys(taste.knownTracks).length} songs you know.`);
+  } catch (e) {
+    if (!quiet) toast(e.message);
+  }
+  renderSettings();
+  updateBanner();
+  ensureTasteTags().then(renderSettings);
+}
+
+async function refreshLastfmTaste() {
+  const { lastfmUser, lastfmKey } = settings();
+  if (!lastfmUser || !lastfmKey) return;
+  try {
+    const [artists, tracks] = await Promise.all([src.lfmUserTopArtists(lastfmUser, lastfmKey), src.lfmUserTopTracks(lastfmUser, lastfmKey)]);
+    const artistWeight = {};
+    artists.forEach((a) => (artistWeight[a.name.toLowerCase()] = a.plays));
+    const knownTracks = {};
+    tracks.forEach((t) => (knownTracks[`${t.title}|${t.artist}`.toLowerCase()] = 1));
+    store.set('taste_lastfm', { source: 'lastfm', updated: Date.now(), artistWeight, knownTracks });
+  } catch (e) {
+    toast(`Last.fm user: ${e.message}`);
+  }
+  renderSettings();
+  ensureTasteTags().then(renderSettings);
+}
+
+async function importFiles(files) {
+  const artistMs = {};
+  const knownTracks = {};
+  let rows = 0;
+  for (const f of files) {
+    let data;
+    try {
+      data = JSON.parse(await f.text());
+    } catch {
+      continue;
+    }
+    if (Array.isArray(data)) {
+      for (const r of data) {
+        // Account data export: { artistName, trackName, msPlayed }
+        // Extended history:    { master_metadata_album_artist_name, master_metadata_track_name, ms_played }
+        const artist = r.artistName || r.master_metadata_album_artist_name;
+        const track = r.trackName || r.master_metadata_track_name;
+        const ms = r.msPlayed ?? r.ms_played ?? 0;
+        if (!artist || !track) continue;
+        rows++;
+        artistMs[artist.toLowerCase()] = (artistMs[artist.toLowerCase()] || 0) + ms;
+        if (ms > 30000) knownTracks[`${track}|${artist}`.toLowerCase()] = 1;
+      }
+    } else if (data?.tracks) {
+      // YourLibrary.json
+      for (const t of data.tracks) {
+        if (!t.artist || !t.track) continue;
+        rows++;
+        artistMs[t.artist.toLowerCase()] = (artistMs[t.artist.toLowerCase()] || 0) + 600000;
+        knownTracks[`${t.track}|${t.artist}`.toLowerCase()] = 1;
+      }
+    }
+  }
+  if (!rows) {
+    $('importStatus').textContent = "Couldn't find listening history in those files.";
+    return;
+  }
+  // Keep the 300 most-played artists so storage stays small.
+  const artistWeight = Object.fromEntries(Object.entries(artistMs).sort((a, b) => b[1] - a[1]).slice(0, 300));
+  const prev = store.get('taste_import');
+  store.set('taste_import', {
+    source: 'import',
+    updated: Date.now(),
+    artistWeight: { ...(prev?.artistWeight || {}), ...artistWeight },
+    knownTracks: { ...(prev?.knownTracks || {}), ...knownTracks },
+  });
+  $('importStatus').textContent = `Imported ${rows.toLocaleString()} plays from ${files.length} file(s).`;
+  renderSettings();
+  updateBanner();
+  ensureTasteTags().then(renderSettings);
+}
+
+// ---------------- settings sheet ----------------
+function renderSettings() {
+  const s = settings();
+  $('auddToken').value = s.auddToken || '';
+  $('lastfmKey').value = s.lastfmKey || '';
+  $('lastfmUser').value = s.lastfmUser || '';
+  const loggedIn = spotify.isLoggedIn();
+  const sp = store.get('taste_spotify');
+  $('spotifyStatus').textContent = loggedIn
+    ? sp
+      ? `Connected. Taste updated ${new Date(sp.updated).toLocaleDateString()}.`
+      : 'Connected.'
+    : 'Not connected.';
+  $('spotifyLogin').hidden = loggedIn;
+  $('spotifyRefresh').hidden = !loggedIn;
+  $('spotifyLogout').hidden = !loggedIn;
+
+  const t = combinedTaste();
+  $('tasteStatus').textContent = t.topArtists.length
+    ? `${t.topArtists.length} artists and ${Object.keys(t.knownTracks).length} songs from ${t.sources} source(s). Top artists:`
+    : 'No taste data yet — connect Spotify or import your history.';
+  const tagChips = t.tags
+    ? Object.entries(t.tags)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 8)
+        .map(([k]) => `<span class="chip mood">${esc(k)}</span>`)
+        .join('')
+    : '';
+  $('tasteChips').innerHTML =
+    t.topArtists
+      .slice(0, 12)
+      .map((a) => `<span class="chip">${esc(a)}</span>`)
+      .join('') + tagChips;
+}
+
+function openSettings() {
+  renderSettings();
+  $('settings').showModal();
+}
+
+function saveSettings() {
+  const prev = settings();
+  const next = {
+    auddToken: $('auddToken').value.trim(),
+    lastfmKey: $('lastfmKey').value.trim(),
+    lastfmUser: $('lastfmUser').value.trim(),
+  };
+  store.set('settings', next);
+  updateBanner();
+  if (next.lastfmUser && (next.lastfmUser !== prev.lastfmUser || next.lastfmKey !== prev.lastfmKey)) refreshLastfmTaste();
+  else if (next.lastfmKey && next.lastfmKey !== prev.lastfmKey) ensureTasteTags().then(renderSettings);
+  if (!next.lastfmUser) store.remove('taste_lastfm');
+  toast('Settings saved');
+}
+
+// ---------------- listening ----------------
+function setMicUi(mode, text, hint) {
+  const wrap = document.querySelector('.mic-wrap');
+  wrap.classList.toggle('listening', mode === 'listening');
+  wrap.classList.toggle('working', mode === 'working');
+  if (mode !== 'listening') setProgress(0);
+  $('micStatus').textContent = text;
+  $('micHint').textContent = hint ?? '';
+}
+function setProgress(p) {
+  document.querySelector('.progress circle').style.strokeDashoffset = String(100 - p * 100);
+}
+
+async function onMic() {
+  if (state.recording) {
+    state.recording.abort(); // stop early, identify what we have
+    return;
+  }
+  if (state.busy) return;
+  const { auddToken } = settings();
+  if (!auddToken) {
+    toast('Add your free AudD token first');
+    openSettings();
+    return;
+  }
+  state.busy = true;
+  stopPreview();
+  const ctrl = new AbortController();
+  state.recording = ctrl;
+  try {
+    setMicUi('listening', 'Listening…', 'Tap again to stop early.');
+    const wrap = document.querySelector('.mic-wrap');
+    const blob = await recordClip(RECORD_SECONDS, {
+      signal: ctrl.signal,
+      onLevel: (l) => wrap.style.setProperty('--level', l.toFixed(3)),
+      onTick: setProgress,
+    });
+    state.recording = null;
+    if (!blob || blob.size < 2000 || blob.seconds < 3) {
+      setMicUi('idle', 'That was too short', 'Listen for at least 3–4 seconds.');
+      return;
+    }
+    setMicUi('working', 'Recognising…', '');
+    const song = await identify(blob, auddToken);
+    if (!song) {
+      setMicUi('idle', "Couldn't catch that one", 'Try again closer to the music, or type the song instead.');
+      return;
+    }
+    setMicUi('idle', 'Tap to find the vibe', 'Hold your phone near the music for about 10 seconds.');
+    showSong(song);
+  } catch (e) {
+    setMicUi('idle', 'Something went wrong', e.message);
+  } finally {
+    state.recording = null;
+    state.busy = false;
+  }
+}
+
+async function onTypeSubmit(ev) {
+  ev.preventDefault();
+  const title = $('typeTitle').value.trim();
+  const artist = $('typeArtist').value.trim();
+  if (!title || !artist) return;
+  showSong({ title, artist, typed: true });
+}
+
+// ---------------- result view ----------------
+function show(view) {
+  $('home').hidden = view !== 'home';
+  $('result').hidden = view !== 'result';
+  window.scrollTo({ top: 0 });
+  if (view === 'home') renderHistory();
+}
+
+const spotifyUrl = (t) =>
+  t.spotifyId ? `https://open.spotify.com/track/${t.spotifyId}` : `https://open.spotify.com/search/${encodeURIComponent(`${t.title} ${t.artist}`)}`;
+
+function fmtDuration(ms) {
+  if (!ms) return '';
+  const s = Math.round(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function renderNow(seed) {
+  $('nowTitle').textContent = seed.title;
+  $('nowArtist').textContent = seed.artist;
+  const img = $('nowImg');
+  if (seed.image) img.src = seed.image;
+  else img.removeAttribute('src');
+  const year = seed.releaseDate ? String(seed.releaseDate).slice(0, 4) : '';
+  const meta = [seed.album, year, fmtDuration(seed.durationMs), seed.bpm ? `${Math.round(seed.bpm)} BPM` : '', seed.label].filter(Boolean);
+  $('nowMeta').textContent = meta.join(' · ');
+  $('nowSpotify').href = spotifyUrl(seed);
+  $('nowPreview').hidden = !seed.preview;
+}
+
+function renderVibe(vibe, features, about) {
+  $('vibeChips').innerHTML =
+    vibe.moods.map((m) => `<span class="chip mood">${esc(m)}</span>`).join('') + vibe.genres.map((g) => `<span class="chip">${esc(g)}</span>`).join('');
+  const f = features || {};
+  const bars = [
+    ['Energy', f.energy],
+    ['Happiness', f.valence],
+    ['Danceability', f.danceability],
+    ['Acoustic', f.acousticness],
+  ].filter(([, v]) => typeof v === 'number');
+  $('features').innerHTML = bars
+    .map(([n, v]) => `<div class="feat">${n}<div class="bar"><i style="width:${Math.round(v * 100)}%"></i></div></div>`)
+    .join('');
+  if (typeof f.tempo === 'number' && state.seed && !state.seed.bpm) {
+    state.seed.bpm = f.tempo;
+    renderNow(state.seed);
+  }
+  $('about').hidden = !about;
+  $('about').textContent = about || '';
+}
+
+function pushHistory(seed) {
+  const list = store.get('history', []).filter((h) => !(h.title === seed.title && h.artist === seed.artist));
+  list.unshift({ title: seed.title, artist: seed.artist, image: seed.image, spotifyId: seed.spotifyId, at: Date.now() });
+  store.set('history', list.slice(0, 20));
+}
+
+function renderHistory() {
+  const list = store.get('history', []);
+  $('historyWrap').hidden = !list.length;
+  $('history').innerHTML = list
+    .slice(0, 8)
+    .map(
+      (h, i) => `<button class="hist-item" data-i="${i}">
+        ${h.image ? `<img src="${esc(h.image)}" alt="" loading="lazy" onerror="this.remove()">` : '<span class="art-ph"></span>'}
+        <span><div class="t">${esc(h.title)}</div><div class="a">${esc(h.artist)}</div></span>
+      </button>`,
+    )
+    .join('');
+}
+
+async function showSong(song) {
+  const run = ++state.runId;
+  const seed = { ...song };
+  state.seed = seed;
+  state.candidates = [];
+  $('list').innerHTML = '';
+  $('vibeChips').innerHTML = '';
+  $('features').innerHTML = '';
+  $('about').hidden = true;
+  $('saveBtn').hidden = true;
+  $('saveBtn').onclick = null;
+  $('saveBtn').disabled = false;
+  $('saveBtn').textContent = 'Save as Spotify playlist';
+  $('listCount').textContent = '';
+  setLoading('Getting song details…');
+  renderNow(seed);
+  show('result');
+
+  const { lastfmKey } = settings();
+  const loggedIn = spotify.isLoggedIn();
+
+  // Fill in details: Spotify (id, art, album), Deezer (preview, BPM), Last.fm (about).
+  const [sp, dz, info] = await Promise.all([
+    loggedIn && !seed.spotifyId ? spotify.findTrack(seed.title, seed.artist).catch(() => null) : null,
+    !seed.preview || !seed.image || !seed.deezerArtistId ? src.dzSearchTrack(seed.title, seed.artist) : null,
+    lastfmKey ? src.lfmTrackInfo(seed.artist, seed.title, lastfmKey).catch(() => null) : null,
+  ]);
+  if (run !== state.runId) return;
+  if (sp) {
+    seed.spotifyId = sp.id;
+    seed.image ||= sp.album?.images?.[0]?.url;
+    seed.album ||= sp.album?.name;
+    seed.releaseDate ||= sp.album?.release_date;
+    seed.durationMs ||= sp.duration_ms;
+    if (seed.typed) {
+      seed.title = sp.name;
+      seed.artist = sp.artists[0]?.name || seed.artist;
+    }
+  }
+  if (dz) {
+    seed.image ||= dz.image;
+    seed.preview ||= dz.preview;
+    seed.deezerId ||= dz.deezerId;
+    seed.deezerArtistId ||= dz.artistId;
+    if (seed.typed && !sp) {
+      seed.title = dz.title;
+      seed.artist = dz.artist;
+    }
+  }
+  if (seed.deezerId && !seed.bpm) {
+    const d = await src.dzTrackDetails(seed.deezerId);
+    if (d?.bpm > 0) seed.bpm = d.bpm;
+    seed.releaseDate ||= d?.release_date;
+    seed.album ||= d?.album?.title;
+    seed.durationMs ||= d?.duration ? d.duration * 1000 : null;
+  }
+  if (info) {
+    seed.album ||= info.album?.title;
+    seed.durationMs ||= Number(info.duration) || null;
+  }
+  const listeners = info?.listeners ? `${Number(info.listeners).toLocaleString()} listeners on Last.fm` : '';
+  const wiki = (info?.wiki?.summary || '').replace(/<a .*?<\/a>\.?/g, '').replace(/<[^>]+>/g, '').trim();
+  const about = [wiki, listeners].filter(Boolean).join(' — ');
+  renderNow(seed);
+  pushHistory(seed);
+
+  try {
+    const taste = await ensureTasteTags();
+    if (run !== state.runId) return;
+    const res = await findSimilar(seed, { lastfmKey, taste, onProgress: (t) => run === state.runId && setLoading(t) });
+    if (run !== state.runId) return;
+    renderVibe(res.vibe.moods.length || res.vibe.genres.length ? res.vibe : describeVibe(res.seedTags, res.features), res.features, about);
+    state.candidates = res.candidates;
+    renderList();
+    setLoading(null);
+    if (!res.candidates.length) {
+      $('list').innerHTML = `<li class="muted">No similar songs found${lastfmKey ? '' : ' — adding a free Last.fm key in Settings gives much better results'}.</li>`;
+    }
+    $('saveBtn').hidden = !(spotify.isLoggedIn() && res.candidates.length);
+  } catch (e) {
+    setLoading(null);
+    $('list').innerHTML = `<li class="muted">Couldn't load similar songs: ${esc(e.message)}</li>`;
+  }
+}
+
+function setLoading(text) {
+  $('loading').hidden = !text;
+  if (text) $('loadingText').textContent = text;
+}
+
+function renderList() {
+  const familiarity = Number($('familiarity').value) / 100;
+  state.shown = rank(state.candidates, { familiarity, seedArtist: state.seed.artist, limit: 30 });
+  $('listCount').textContent = state.shown.length ? `${state.shown.length} songs` : '';
+  $('list').innerHTML = state.shown
+    .map(
+      (t, i) => `<li class="track" data-i="${i}">
+        <button class="art ${t.preview ? '' : 'noprev'}" data-act="play" aria-label="Play preview">
+          ${t.image ? `<img src="${esc(t.image)}" alt="" loading="lazy" onerror="this.remove()">` : ''}
+          ${t.preview ? '<span class="play">▶</span>' : ''}
+        </button>
+        <div class="info">
+          <div class="t">${esc(t.title)}</div>
+          <div class="a">${esc(t.artist)}</div>
+          <div class="why">${esc(reasonFor(t))}</div>
+        </div>
+        <a class="open" href="${esc(spotifyUrl(t))}" target="_blank" rel="noopener" aria-label="Open in Spotify">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4.6 14.4a.6.6 0 0 1-.9.2c-2.4-1.5-5.4-1.8-8.9-1a.6.6 0 1 1-.3-1.2c3.8-.9 7.2-.5 9.9 1.1.3.2.4.6.2.9Zm1.2-2.7a.8.8 0 0 1-1.1.3c-2.7-1.7-6.9-2.2-10.2-1.2a.8.8 0 1 1-.4-1.5c3.7-1.1 8.4-.6 11.5 1.3.4.3.5.8.2 1.1Zm.1-2.8C14.7 9 9.4 8.8 6.3 9.7a1 1 0 1 1-.6-1.8c3.5-1.1 9.4-.9 13.1 1.3a1 1 0 0 1-.9 1.7Z"/></svg>
+        </a>
+      </li>`,
+    )
+    .join('');
+  enrichShown();
+}
+
+// Fetch cover art + 30s previews from Deezer for list items that don't have them yet.
+let enrichRun = 0;
+async function enrichShown() {
+  const run = ++enrichRun;
+  const todo = state.shown.filter((t) => !t.image || !t.preview).filter((t) => !t.enriched);
+  let i = 0;
+  const worker = async () => {
+    while (i < todo.length && run === enrichRun) {
+      const t = todo[i++];
+      t.enriched = true;
+      const dz = await src.dzSearchTrack(t.title, t.artist).catch(() => null);
+      if (!dz) continue;
+      const orig = state.candidates.find((c) => c.title === t.title && c.artist === t.artist);
+      for (const obj of [t, orig].filter(Boolean)) {
+        obj.image ||= dz.image;
+        obj.preview ||= dz.preview;
+        obj.enriched = true;
+      }
+      const idx = state.shown.indexOf(t);
+      const li = document.querySelector(`.track[data-i="${idx}"] .art`);
+      if (li && run === enrichRun) {
+        li.classList.toggle('noprev', !t.preview);
+        li.innerHTML = `${t.image ? `<img src="${esc(t.image)}" alt="" onerror="this.remove()">` : ''}${t.preview ? '<span class="play">▶</span>' : ''}`;
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+}
+
+// ---------------- previews ----------------
+function stopPreview() {
+  const p = $('player');
+  p.pause();
+  document.querySelectorAll('.track.playing').forEach((el) => el.classList.remove('playing'));
+  document.querySelectorAll('.track .play').forEach((el) => (el.textContent = '▶'));
+  $('nowPreview').textContent = '▶ Preview';
+}
+
+function playPreview(url, el, label) {
+  const p = $('player');
+  const same = p.src === url && !p.paused;
+  stopPreview();
+  if (same) return;
+  p.src = url;
+  p.play().catch(() => toast("Couldn't play the preview"));
+  if (el) {
+    el.classList.add('playing');
+    const icon = el.querySelector('.play');
+    if (icon) icon.textContent = '❚❚';
+  }
+  if (label) label.textContent = '❚❚ Pause';
+}
+
+// ---------------- playlist ----------------
+async function savePlaylist() {
+  const btn = $('saveBtn');
+  btn.disabled = true;
+  try {
+    const tracks = state.shown.slice(0, 30);
+    const uris = [];
+    if (state.seed.spotifyId) uris.push(`spotify:track:${state.seed.spotifyId}`);
+    let done = 0;
+    let i = 0;
+    const worker = async () => {
+      while (i < tracks.length) {
+        const t = tracks[i++];
+        if (!t.spotifyId) {
+          const found = await spotify.findTrack(t.title, t.artist).catch(() => null);
+          if (found) t.spotifyId = found.id;
+        }
+        btn.textContent = `Finding songs on Spotify… ${++done}/${tracks.length}`;
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    tracks.forEach((t) => t.spotifyId && uris.push(`spotify:track:${t.spotifyId}`));
+    btn.textContent = 'Creating playlist…';
+    const pl = await spotify.createPlaylist(
+      `Vibe: ${state.seed.title}`,
+      `Songs with the same vibe as ${state.seed.title} by ${state.seed.artist}. Made with Vibe Finder.`,
+      [...new Set(uris)],
+    );
+    toast(`Playlist saved with ${new Set(uris).size} songs`);
+    btn.textContent = 'Open playlist in Spotify';
+    btn.disabled = false;
+    btn.onclick = () => window.open(pl.external_urls?.spotify || `https://open.spotify.com/playlist/${pl.id}`, '_blank');
+    return;
+  } catch (e) {
+    toast(`Couldn't save the playlist: ${e.message}`, 5000);
+  }
+  btn.disabled = false;
+  btn.textContent = 'Save as Spotify playlist';
+}
+
+// ---------------- wiring ----------------
+function wire() {
+  $('micBtn').addEventListener('click', onMic);
+  $('settingsBtn').addEventListener('click', openSettings);
+  $('homeBtn').addEventListener('click', () => {
+    stopPreview();
+    show('home');
+  });
+  $('againBtn').addEventListener('click', () => {
+    stopPreview();
+    show('home');
+    onMic();
+  });
+  $('typeBtn').addEventListener('click', () => {
+    $('typeForm').hidden = !$('typeForm').hidden;
+    if (!$('typeForm').hidden) $('typeTitle').focus();
+  });
+  $('typeForm').addEventListener('submit', onTypeSubmit);
+  $('history').addEventListener('click', (e) => {
+    const b = e.target.closest('.hist-item');
+    if (!b) return;
+    const h = store.get('history', [])[Number(b.dataset.i)];
+    if (h) showSong({ title: h.title, artist: h.artist, image: h.image, spotifyId: h.spotifyId });
+  });
+  $('familiarity').addEventListener('input', () => {
+    store.set('familiarity', $('familiarity').value);
+    if (state.candidates.length) {
+      stopPreview();
+      renderList();
+    }
+  });
+  $('list').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-act="play"]');
+    if (!btn) return;
+    const li = btn.closest('.track');
+    const t = state.shown[Number(li.dataset.i)];
+    if (t?.preview) playPreview(t.preview, li);
+  });
+  $('nowPreview').addEventListener('click', () => state.seed?.preview && playPreview(state.seed.preview, null, $('nowPreview')));
+  $('player').addEventListener('ended', stopPreview);
+  $('saveBtn').addEventListener('click', () => {
+    if (!$('saveBtn').onclick) savePlaylist();
+  });
+
+  $('settingsForm').addEventListener('submit', (e) => {
+    if (e.submitter?.value === 'save') saveSettings();
+  });
+  $('closeSettings').addEventListener('click', () => $('settings').close());
+  $('spotifyLogin').addEventListener('click', () => {
+    saveSettings();
+    spotify.login().catch((e) => toast(e.message));
+  });
+  $('spotifyRefresh').addEventListener('click', () => refreshSpotifyTaste());
+  $('spotifyLogout').addEventListener('click', () => {
+    spotify.logout();
+    store.remove('taste_spotify');
+    renderSettings();
+    updateBanner();
+  });
+  $('importFiles').addEventListener('change', (e) => e.target.files.length && importFiles([...e.target.files]));
+  $('clearData').addEventListener('click', () => {
+    if (!confirm('Clear keys, Spotify connection, taste profile and history from this device?')) return;
+    try {
+      Object.keys(localStorage)
+        .filter((k) => k.startsWith('vf_'))
+        .forEach((k) => localStorage.removeItem(k));
+    } catch {}
+    location.reload();
+  });
+}
+
+async function init() {
+  wire();
+  $('familiarity').value = store.get('familiarity', '25');
+  renderHistory();
+  try {
+    const token = await spotify.handleRedirect();
+    if (token) {
+      toast('Spotify connected');
+      refreshSpotifyTaste(true).then(() => toast('Your Spotify taste is loaded'));
+    }
+  } catch (e) {
+    toast(e.message, 5000);
+  }
+  // Refresh the Spotify taste profile every few days.
+  const sp = store.get('taste_spotify');
+  if (spotify.isLoggedIn() && (!sp || Date.now() - sp.updated > 3 * 864e5)) refreshSpotifyTaste(true);
+  updateBanner();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+init();
